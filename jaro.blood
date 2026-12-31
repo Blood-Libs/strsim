@@ -1,0 +1,609 @@
+/// Jaro and Jaro-Winkler string/slice similarity (`strsim 0.11.1` exact IEEE-754 parity).
+///
+/// Optimizations:
+/// - Bit-parallel `u64` matching with `peq[128]` + `TZCNT` transposition count
+///   for ASCII strings `<= 64` bytes (O(|a| + |b|), 0 heap allocs).
+/// - Stack-buffered `[u8; 256]` flags for strings up to 256 bytes / 128 Unicode
+///   scalars (0 heap allocs), falling back seamlessly to `Vec<u8>` for long inputs.
+/// - Single-pass UTF-8 decoding shared between Jaro and Winkler prefix scoring.
+namespace strsim
+
+@inline(always)
+@overflow(wrap)
+priv fn jaro_formula(matches: u64, transpositions: u64, a_len: u64, b_len: u64) -> f64 {
+    if matches == 0u64 {
+        return 0.0
+    }
+    let mf: f64 = matches.to_f64()
+    ((mf / a_len.to_f64())
+        + (mf / b_len.to_f64())
+        + ((matches - transpositions).to_f64() / mf))
+        / 3.0
+}
+
+@inline(always)
+priv fn winkler_boost(sim: f64, prefix_len: u64) -> f64 {
+    if sim > 0.7 {
+        sim + 0.1 * prefix_len.to_f64() * (1.0 - sim)
+    } else {
+        sim
+    }
+}
+
+/// Bit-parallel Jaro for ASCII `[u8]` slices with `1 <= a.len() <= 64` and
+/// `1 <= b.len() <= 64`. Zero heap allocations.
+@overflow(wrap)
+priv fn jaro_ascii64(a: [u8], b: [u8]) -> f64 {
+    let alen: u64 = a.len()
+    let blen: u64 = b.len()
+    let sr0: u64 = max_u64(alen, blen) >> 1u64
+    let search_range: u64 = if sr0 > 0u64 { sr0 - 1u64 } else { 0u64 }
+
+    let a_flags: u64 = 0u64
+    let b_flags: u64 = 0u64
+    let matches: u64 = 0u64
+
+    if blen >= 12u64 && alen >= 12u64 {
+        // O(alen + blen) bit-parallel matching via per-ASCII-byte bitmask `peq`.
+        let peq: [u64; 128] = [0u64; 128]
+        let jb: u64 = 0u64
+        while jb < blen {
+            let c: u64 = (b[jb] & 0x7Fu8).to_u64()
+            peq[c] = peq[c] | (1u64 << jb)
+            jb += 1u64
+        }
+        let i: u64 = 0u64
+        while i < alen {
+            let min_bound: u64 = if i > search_range { i - search_range } else { 0u64 }
+            let max_bound: u64 = min_u64(blen, i + search_range + 1u64)
+            if min_bound < max_bound {
+                let wlen: u64 = max_bound - min_bound
+                let base_mask: u64 = if wlen >= 64u64 {
+                    0xFFFF_FFFF_FFFF_FFFFu64
+                } else {
+                    (1u64 << wlen) - 1u64
+                }
+                let win_mask: u64 = base_mask << min_bound
+                let cand: u64 = peq[(a[i] & 0x7Fu8).to_u64()] & ~b_flags & win_mask
+                if cand != 0u64 {
+                    let j: u64 = cand.trailing_zeros()
+                    a_flags = a_flags | (1u64 << i)
+                    b_flags = b_flags | (1u64 << j)
+                    matches += 1u64
+                }
+            }
+            i += 1u64
+        }
+    } else {
+        // Short strings: direct bounded scan with `u64` bitset (skips 1 KiB peq init).
+        let i: u64 = 0u64
+        while i < alen {
+            let min_bound: u64 = if i > search_range { i - search_range } else { 0u64 }
+            let max_bound: u64 = min_u64(blen, i + search_range + 1u64)
+            let ca: u8 = a[i]
+            let j: u64 = min_bound
+            while j < max_bound {
+                let bit: u64 = 1u64 << j
+                if (b_flags & bit) == 0u64 && ca == b[j] {
+                    a_flags = a_flags | (1u64 << i)
+                    b_flags = b_flags | bit
+                    matches += 1u64
+                    break
+                }
+                j += 1u64
+            }
+            i += 1u64
+        }
+    }
+
+    if matches == 0u64 {
+        return 0.0
+    }
+
+    let trans: u64 = 0u64
+    let af: u64 = a_flags
+    let bf: u64 = b_flags
+    while af != 0u64 {
+        let ia: u64 = af.trailing_zeros()
+        let ib: u64 = bf.trailing_zeros()
+        if a[ia] != b[ib] {
+            trans += 1u64
+        }
+        af = af & (af - 1u64)
+        bf = bf & (bf - 1u64)
+    }
+    jaro_formula(matches, trans >> 1u64, alen, blen)
+}
+
+/// Stack-buffered Jaro for `[u8]` (`a.len() <= 256 && b.len() <= 256`).
+@overflow(wrap)
+priv fn jaro_u8_stack256(a: [u8], b: [u8]) -> f64 {
+    let alen: u64 = a.len()
+    let blen: u64 = b.len()
+    let sr0: u64 = max_u64(alen, blen) >> 1u64
+    let search_range: u64 = if sr0 > 0u64 { sr0 - 1u64 } else { 0u64 }
+
+    let a_flags: [u8; 256] = [0u8; 256]
+    let b_flags: [u8; 256] = [0u8; 256]
+    let matches: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < alen {
+        let min_bound: u64 = if i > search_range { i - search_range } else { 0u64 }
+        let max_bound: u64 = min_u64(blen, i + search_range + 1u64)
+        let ca: u8 = a[i]
+        let j: u64 = min_bound
+        while j < max_bound {
+            if b_flags[j] == 0u8 && ca == b[j] {
+                a_flags[i] = 1u8
+                b_flags[j] = 1u8
+                matches += 1u64
+                break
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+
+    if matches == 0u64 {
+        return 0.0
+    }
+
+    let trans: u64 = 0u64
+    let k: u64 = 0u64
+    let ia: u64 = 0u64
+    while ia < alen {
+        if a_flags[ia] != 0u8 {
+            while b_flags[k] == 0u8 {
+                k += 1u64
+            }
+            if a[ia] != b[k] {
+                trans += 1u64
+            }
+            k += 1u64
+        }
+        ia += 1u64
+    }
+    jaro_formula(matches, trans >> 1u64, alen, blen)
+}
+
+/// Arbitrary-length `[u8]` Jaro fallback (`Vec<u8>` flags). Also used as
+/// reference implementation in property tests.
+@overflow(wrap)
+priv fn jaro_u8_vec(a: [u8], b: [u8]) -> f64 {
+    let alen: u64 = a.len()
+    let blen: u64 = b.len()
+    if alen == 0u64 && blen == 0u64 { return 1.0 }
+    if alen == 0u64 || blen == 0u64 { return 0.0 }
+    let sr0: u64 = max_u64(alen, blen) >> 1u64
+    let search_range: u64 = if sr0 > 0u64 { sr0 - 1u64 } else { 0u64 }
+
+    let a_flags: Vec<u8> = Vec.filled(alen, 0u8)
+    let b_flags: Vec<u8> = Vec.filled(blen, 0u8)
+    let matches: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < alen {
+        let min_bound: u64 = if i > search_range { i - search_range } else { 0u64 }
+        let max_bound: u64 = min_u64(blen, i + search_range + 1u64)
+        let ca: u8 = a[i]
+        let j: u64 = min_bound
+        while j < max_bound {
+            if b_flags[j] == 0u8 && ca == b[j] {
+                a_flags[i] = 1u8
+                b_flags[j] = 1u8
+                matches += 1u64
+                break
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+
+    if matches == 0u64 {
+        return 0.0
+    }
+
+    let trans: u64 = 0u64
+    let k: u64 = 0u64
+    let ia: u64 = 0u64
+    while ia < alen {
+        if a_flags[ia] != 0u8 {
+            while b_flags[k] == 0u8 {
+                k += 1u64
+            }
+            if a[ia] != b[k] {
+                trans += 1u64
+            }
+            k += 1u64
+        }
+        ia += 1u64
+    }
+    jaro_formula(matches, trans >> 1u64, alen, blen)
+}
+
+@overflow(wrap)
+priv fn jaro_ascii(a: [u8], b: [u8]) -> f64 {
+    let alen: u64 = a.len()
+    let blen: u64 = b.len()
+    if alen == 0u64 && blen == 0u64 { return 1.0 }
+    if alen == 0u64 || blen == 0u64 { return 0.0 }
+    if alen == blen && std.bytes.eq(a, b) { return 1.0 }
+    if alen <= 64u64 && blen <= 64u64 {
+        return jaro_ascii64(a, b)
+    }
+    if alen <= 256u64 && blen <= 256u64 {
+        return jaro_u8_stack256(a, b)
+    }
+    jaro_u8_vec(a, b)
+}
+
+/// Core Jaro over `[u32]` slices (zero-alloc for `<= 64` via `u64` bitsets and
+/// `<= 256` via stack flags, `Vec<u8>` fallback for longer slices).
+@overflow(wrap)
+priv fn jaro_u32_core(a: [u32], b: [u32]) -> f64 {
+    let alen: u64 = a.len()
+    let blen: u64 = b.len()
+    if alen == 0u64 && blen == 0u64 { return 1.0 }
+    if alen == 0u64 || blen == 0u64 { return 0.0 }
+
+    let sr0: u64 = max_u64(alen, blen) >> 1u64
+    let search_range: u64 = if sr0 > 0u64 { sr0 - 1u64 } else { 0u64 }
+
+    if alen <= 64u64 && blen <= 64u64 {
+        let a_flags: u64 = 0u64
+        let b_flags: u64 = 0u64
+        let matches: u64 = 0u64
+        let i: u64 = 0u64
+        while i < alen {
+            let min_bound: u64 = if i > search_range { i - search_range } else { 0u64 }
+            let max_bound: u64 = min_u64(blen, i + search_range + 1u64)
+            let ca: u32 = a[i]
+            let j: u64 = min_bound
+            while j < max_bound {
+                let bit: u64 = 1u64 << j
+                if (b_flags & bit) == 0u64 && ca == b[j] {
+                    a_flags = a_flags | (1u64 << i)
+                    b_flags = b_flags | bit
+                    matches += 1u64
+                    break
+                }
+                j += 1u64
+            }
+            i += 1u64
+        }
+        if matches == 0u64 { return 0.0 }
+        let trans: u64 = 0u64
+        let af: u64 = a_flags
+        let bf: u64 = b_flags
+        while af != 0u64 {
+            let ia: u64 = af.trailing_zeros()
+            let ib: u64 = bf.trailing_zeros()
+            if a[ia] != b[ib] {
+                trans += 1u64
+            }
+            af = af & (af - 1u64)
+            bf = bf & (bf - 1u64)
+        }
+        return jaro_formula(matches, trans >> 1u64, alen, blen)
+    }
+
+    if alen <= 256u64 && blen <= 256u64 {
+        let a_flags: [u8; 256] = [0u8; 256]
+        let b_flags: [u8; 256] = [0u8; 256]
+        let matches: u64 = 0u64
+        let i: u64 = 0u64
+        while i < alen {
+            let min_bound: u64 = if i > search_range { i - search_range } else { 0u64 }
+            let max_bound: u64 = min_u64(blen, i + search_range + 1u64)
+            let ca: u32 = a[i]
+            let j: u64 = min_bound
+            while j < max_bound {
+                if b_flags[j] == 0u8 && ca == b[j] {
+                    a_flags[i] = 1u8
+                    b_flags[j] = 1u8
+                    matches += 1u64
+                    break
+                }
+                j += 1u64
+            }
+            i += 1u64
+        }
+        if matches == 0u64 { return 0.0 }
+        let trans: u64 = 0u64
+        let k: u64 = 0u64
+        let ia: u64 = 0u64
+        while ia < alen {
+            if a_flags[ia] != 0u8 {
+                while b_flags[k] == 0u8 {
+                    k += 1u64
+                }
+                if a[ia] != b[k] {
+                    trans += 1u64
+                }
+                k += 1u64
+            }
+            ia += 1u64
+        }
+        return jaro_formula(matches, trans >> 1u64, alen, blen)
+    }
+
+    let a_flags: Vec<u8> = Vec.filled(alen, 0u8)
+    let b_flags: Vec<u8> = Vec.filled(blen, 0u8)
+    let matches: u64 = 0u64
+    let i: u64 = 0u64
+    while i < alen {
+        let min_bound: u64 = if i > search_range { i - search_range } else { 0u64 }
+        let max_bound: u64 = min_u64(blen, i + search_range + 1u64)
+        let ca: u32 = a[i]
+        let j: u64 = min_bound
+        while j < max_bound {
+            if b_flags[j] == 0u8 && ca == b[j] {
+                a_flags[i] = 1u8
+                b_flags[j] = 1u8
+                matches += 1u64
+                break
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    if matches == 0u64 { return 0.0 }
+    let trans: u64 = 0u64
+    let k: u64 = 0u64
+    let ia: u64 = 0u64
+    while ia < alen {
+        if a_flags[ia] != 0u8 {
+            while b_flags[k] == 0u8 {
+                k += 1u64
+            }
+            if a[ia] != b[k] {
+                trans += 1u64
+            }
+            k += 1u64
+        }
+        ia += 1u64
+    }
+    jaro_formula(matches, trans >> 1u64, alen, blen)
+}
+
+@inline(always)
+priv fn prefix4_u8(a: [u8], b: [u8]) -> u64 {
+    let lim: u64 = min_u64(4u64, min_u64(a.len(), b.len()))
+    let p: u64 = 0u64
+    while p < lim && a[p] == b[p] {
+        p += 1u64
+    }
+    p
+}
+
+@inline(always)
+priv fn prefix4_u32(a: [u32], b: [u32]) -> u64 {
+    let lim: u64 = min_u64(4u64, min_u64(a.len(), b.len()))
+    let p: u64 = 0u64
+    while p < lim && a[p] == b[p] {
+        p += 1u64
+    }
+    p
+}
+
+@inline(always)
+priv fn prefix4_u64(a: [u64], b: [u64]) -> u64 {
+    let lim: u64 = min_u64(4u64, min_u64(a.len(), b.len()))
+    let p: u64 = 0u64
+    while p < lim && a[p] == b[p] {
+        p += 1u64
+    }
+    p
+}
+
+// ---------------------------------------------------------------------------
+// Public String & Generic Slice APIs
+// ---------------------------------------------------------------------------
+
+/// Zero-copy UTF-8 byte-slice variant of [[jaro]].
+pub fn jaro_utf8(ab: [u8], bb: [u8]) -> f64 {
+    if ab.len() == 0u64 && bb.len() == 0u64 { return 1.0 }
+    if ab.len() == 0u64 || bb.len() == 0u64 { return 0.0 }
+    if ab.len() == bb.len() && std.bytes.eq(ab, bb) { return 1.0 }
+    if std.bytes.is_ascii(ab) && std.bytes.is_ascii(bb) {
+        return jaro_ascii(ab, bb)
+    }
+    let buf_a: [u32; 128] = [0u32; 128]
+    let buf_b: [u32; 128] = [0u32; 128]
+    let (la, oka): (u64, bool) = decode_utf8_into_u32(ab, mut buf_a)
+    if oka {
+        let (lb, okb): (u64, bool) = decode_utf8_into_u32(bb, mut buf_b)
+        if okb {
+            return jaro_u32_core(buf_a[0u64..la], buf_b[0u64..lb])
+        }
+    }
+    let va: Vec<u32> = decode_utf8_vec_u32(ab)
+    let vb: Vec<u32> = decode_utf8_vec_u32(bb)
+    jaro_u32_core(va.view_of(), vb.view_of())
+}
+
+/// Zero-copy UTF-8 byte-slice variant of [[jaro_winkler]].
+pub fn jaro_winkler_utf8(ab: [u8], bb: [u8]) -> f64 {
+    if ab.len() == 0u64 && bb.len() == 0u64 { return 1.0 }
+    if ab.len() == 0u64 || bb.len() == 0u64 { return 0.0 }
+    if ab.len() == bb.len() && std.bytes.eq(ab, bb) { return 1.0 }
+    if std.bytes.is_ascii(ab) && std.bytes.is_ascii(bb) {
+        let sim: f64 = jaro_ascii(ab, bb)
+        return if sim > 0.7 { winkler_boost(sim, prefix4_u8(ab, bb)) } else { sim }
+    }
+    let buf_a: [u32; 128] = [0u32; 128]
+    let buf_b: [u32; 128] = [0u32; 128]
+    let (la, oka): (u64, bool) = decode_utf8_into_u32(ab, mut buf_a)
+    if oka {
+        let (lb, okb): (u64, bool) = decode_utf8_into_u32(bb, mut buf_b)
+        if okb {
+            let sa: [u32] = buf_a[0u64..la]
+            let sb: [u32] = buf_b[0u64..lb]
+            let sim: f64 = jaro_u32_core(sa, sb)
+            return if sim > 0.7 { winkler_boost(sim, prefix4_u32(sa, sb)) } else { sim }
+        }
+    }
+    let va: Vec<u32> = decode_utf8_vec_u32(ab)
+    let vb: Vec<u32> = decode_utf8_vec_u32(bb)
+    let sim: f64 = jaro_u32_core(va.view_of(), vb.view_of())
+    if sim > 0.7 { winkler_boost(sim, prefix4_u32(va.view_of(), vb.view_of())) } else { sim }
+}
+
+/// Calculates the Jaro similarity between two strings in `0.0..=1.0`
+/// (higher means more similar).
+@inline
+pub fn jaro(a: str, b: str) -> f64 {
+    jaro_utf8(a, b)
+}
+
+/// Calculates the Jaro-Winkler similarity between two strings in `0.0..=1.0`,
+/// boosting pairs with Jaro `> 0.7` using prefix scale `0.1` capped at 4
+/// Unicode scalars (exact `strsim 0.11.1` formula).
+@inline
+pub fn jaro_winkler(a: str, b: str) -> f64 {
+    jaro_winkler_utf8(a, b)
+}
+
+/// Jaro similarity over arbitrary `[T]` slices.
+pub fn generic_jaro<T: std.Eq>(a: [T], b: [T]) -> f64 {
+    let alen: u64 = a.len()
+    let blen: u64 = b.len()
+    if alen == 0u64 && blen == 0u64 { return 1.0 }
+    if alen == 0u64 || blen == 0u64 { return 0.0 }
+    let sr0: u64 = max_u64(alen, blen) >> 1u64
+    let search_range: u64 = if sr0 > 0u64 { sr0 - 1u64 } else { 0u64 }
+
+    if alen <= 64u64 && blen <= 64u64 {
+        let a_flags: u64 = 0u64
+        let b_flags: u64 = 0u64
+        let matches: u64 = 0u64
+        let i: u64 = 0u64
+        while i < alen {
+            let min_bound: u64 = if i > search_range { i - search_range } else { 0u64 }
+            let max_bound: u64 = min_u64(blen, i + search_range + 1u64)
+            let j: u64 = min_bound
+            while j < max_bound {
+                let bit: u64 = 1u64 << j
+                if (b_flags & bit) == 0u64 && a[i] == b[j] {
+                    a_flags = a_flags | (1u64 << i)
+                    b_flags = b_flags | bit
+                    matches += 1u64
+                    break
+                }
+                j += 1u64
+            }
+            i += 1u64
+        }
+        if matches == 0u64 { return 0.0 }
+        let trans: u64 = 0u64
+        let af: u64 = a_flags
+        let bf: u64 = b_flags
+        while af != 0u64 {
+            let ia: u64 = af.trailing_zeros()
+            let ib: u64 = bf.trailing_zeros()
+            if a[ia] != b[ib] {
+                trans += 1u64
+            }
+            af = af & (af - 1u64)
+            bf = bf & (bf - 1u64)
+        }
+        return jaro_formula(matches, trans >> 1u64, alen, blen)
+    }
+
+    let a_flags: Vec<u8> = Vec.filled(alen, 0u8)
+    let b_flags: Vec<u8> = Vec.filled(blen, 0u8)
+    let matches: u64 = 0u64
+    let i: u64 = 0u64
+    while i < alen {
+        let min_bound: u64 = if i > search_range { i - search_range } else { 0u64 }
+        let max_bound: u64 = min_u64(blen, i + search_range + 1u64)
+        let j: u64 = min_bound
+        while j < max_bound {
+            if b_flags[j] == 0u8 && a[i] == b[j] {
+                a_flags[i] = 1u8
+                b_flags[j] = 1u8
+                matches += 1u64
+                break
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    if matches == 0u64 { return 0.0 }
+    let trans: u64 = 0u64
+    let k: u64 = 0u64
+    let ia: u64 = 0u64
+    while ia < alen {
+        if a_flags[ia] != 0u8 {
+            while b_flags[k] == 0u8 {
+                k += 1u64
+            }
+            if a[ia] != b[k] {
+                trans += 1u64
+            }
+            k += 1u64
+        }
+        ia += 1u64
+    }
+    jaro_formula(matches, trans >> 1u64, alen, blen)
+}
+
+/// Jaro-Winkler similarity over arbitrary `[T]` slices.
+pub fn generic_jaro_winkler<T: std.Eq>(a: [T], b: [T]) -> f64 {
+    let sim: f64 = generic_jaro<T>(a, b)
+    if sim > 0.7 {
+        let lim: u64 = min_u64(4u64, min_u64(a.len(), b.len()))
+        let p: u64 = 0u64
+        while p < lim && a[p] == b[p] {
+            p += 1u64
+        }
+        winkler_boost(sim, p)
+    } else {
+        sim
+    }
+}
+
+/// Jaro similarity over arbitrary `[u8]` byte slices.
+pub fn generic_jaro_u8(a: [u8], b: [u8]) -> f64 {
+    let alen: u64 = a.len()
+    let blen: u64 = b.len()
+    if alen == 0u64 && blen == 0u64 { return 1.0 }
+    if alen == 0u64 || blen == 0u64 { return 0.0 }
+    if alen == blen && std.bytes.eq(a, b) { return 1.0 }
+    if alen <= 64u64 && blen <= 64u64 && std.bytes.is_ascii(a) && std.bytes.is_ascii(b) {
+        return jaro_ascii64(a, b)
+    }
+    if alen <= 256u64 && blen <= 256u64 {
+        return jaro_u8_stack256(a, b)
+    }
+    jaro_u8_vec(a, b)
+}
+
+/// Jaro-Winkler similarity over arbitrary `[u8]` byte slices.
+pub fn generic_jaro_winkler_u8(a: [u8], b: [u8]) -> f64 {
+    let sim: f64 = generic_jaro_u8(a, b)
+    if sim > 0.7 { winkler_boost(sim, prefix4_u8(a, b)) } else { sim }
+}
+
+/// Jaro similarity over `[u32]` slices.
+pub fn generic_jaro_u32(a: [u32], b: [u32]) -> f64 {
+    jaro_u32_core(a, b)
+}
+
+/// Jaro-Winkler similarity over `[u32]` slices.
+pub fn generic_jaro_winkler_u32(a: [u32], b: [u32]) -> f64 {
+    let sim: f64 = jaro_u32_core(a, b)
+    if sim > 0.7 { winkler_boost(sim, prefix4_u32(a, b)) } else { sim }
+}
+
+/// Jaro similarity over `[u64]` slices.
+pub fn generic_jaro_u64(a: [u64], b: [u64]) -> f64 {
+    generic_jaro<u64>(a, b)
+}
+
+/// Jaro-Winkler similarity over `[u64]` slices.
+pub fn generic_jaro_winkler_u64(a: [u64], b: [u64]) -> f64 {
+    let sim: f64 = generic_jaro<u64>(a, b)
+    if sim > 0.7 { winkler_boost(sim, prefix4_u64(a, b)) } else { sim }
+}

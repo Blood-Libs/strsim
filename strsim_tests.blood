@@ -1,0 +1,535 @@
+/// Complete upstream `strsim 0.11.1` test suite port (`src/lib.rs` +
+/// `tests/lib.rs`), plus Unicode/CJK/emoji/diacritics, long-string (>256)
+/// fallback parity, generic slice APIs, and `best_match`/`top_k` tests.
+namespace strsim
+
+priv fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn assert_delta(expected: f64, actual: f64, delta: f64) {
+    assert abs_f64(actual - expected) <= delta
+}
+
+priv fn assert_delta_5(expected: f64, actual: f64) {
+    assert_delta(expected, actual, 0.00001)
+}
+
+// ===========================================================================
+// 1. Upstream `hamming` & `generic_hamming` tests
+// ===========================================================================
+
+test "hamming_empty" {
+    assert hamming("", "")? == 0u64
+}
+
+test "hamming_same" {
+    assert hamming("hamming", "hamming")? == 0u64
+}
+
+test "hamming_numbers" {
+    let a: [u64; 3] = [1u64, 2u64, 4u64]
+    let b: [u64; 3] = [1u64, 2u64, 3u64]
+    assert generic_hamming<u64>(a, b)? == 1u64
+    assert generic_hamming_u64(a, b)? == 1u64
+}
+
+test "hamming_diff" {
+    assert hamming("hamming", "hammers")? == 3u64
+}
+
+test "hamming_diff_multibyte" {
+    assert hamming("hamming", "h香mmüng")? == 2u64
+    assert hamming("h香mmüng", "hamming")? == 2u64
+}
+
+test "hamming_unequal_length" {
+    let res: Result<u64, StrSimError> = try hamming("ham", "hamming")
+    assert res == .Err(.DifferentLengthArgs)
+    assert StrSimError.DifferentLengthArgs.message() == "Differing length arguments provided"
+
+    let res2: Result<u64, StrSimError> = try hamming("hamming", "ham")
+    assert res2 == .Err(.DifferentLengthArgs)
+
+    // Unequal char count with equal byte length (1x3-byte CJK vs 3x1-byte ASCII)
+    let res3: Result<u64, StrSimError> = try hamming("香", "abc")
+    assert res3 == .Err(.DifferentLengthArgs)
+}
+
+test "hamming_names" {
+    assert hamming("Friedrich Nietzs", "Jean-Paul Sartre")? == 14u64
+}
+
+test "hamming_simd_long_ascii_and_unicode" {
+    let a: str = "ACAAGATGCCATTGTCCCCCGGCCTCCTGCTGCTGCTGCTCTCCGGGGACAAGATGCCATTGTCCCCCGGCCTCCTGCTG"
+    let b: str = "CCTGGAGGGTGGCCCCACCGGCCGAGACAGCGAGCATATGCAGGAAGCACAAGATGCCATTGTCCCCCGGCCTCCTGCTG"
+    // First 48 bytes differ in 30 positions, remaining 32 bytes are identical.
+    assert hamming(a, b)? == hamming("ACAAGATGCCATTGTCCCCCGGCCTCCTGCTGCTGCTGCTCTCCGGGG", "CCTGGAGGGTGGCCCCACCGGCCGAGACAGCGAGCATATGCAGGAAGC")?
+    assert hamming(a, a)? == 0u64
+
+    // Non-ASCII occurring after >32 ASCII bytes triggers mid-stream SIMD -> UTF-8 transition.
+    let ua: str = "0123456789012345678901234567890123456789café🚀"
+    let ub: str = "0123456789012345678901234567890123456789cafe🎉"
+    assert hamming(ua, ub)? == 2u64
+}
+
+// ===========================================================================
+// 2. Upstream `jaro` & `generic_jaro` tests
+// ===========================================================================
+
+test "jaro_both_empty" {
+    assert jaro("", "") == 1.0
+}
+
+test "jaro_first_empty" {
+    assert jaro("", "jaro") == 0.0
+}
+
+test "jaro_second_empty" {
+    assert jaro("distance", "") == 0.0
+}
+
+test "jaro_same" {
+    assert jaro("jaro", "jaro") == 1.0
+}
+
+test "jaro_multibyte" {
+    assert_delta(0.818, jaro("testabctest", "testöঙ香test"), 0.001)
+    assert_delta(0.818, jaro("testöঙ香test", "testabctest"), 0.001)
+}
+
+test "jaro_diff_short" {
+    assert_delta(0.767, jaro("dixon", "dicksonx"), 0.001)
+}
+
+test "jaro_diff_one_character" {
+    assert jaro("a", "b") == 0.0
+}
+
+test "jaro_same_one_character" {
+    assert jaro("a", "a") == 1.0
+}
+
+test "generic_jaro_diff" {
+    let a: [u64; 2] = [1u64, 2u64]
+    let b: [u64; 2] = [3u64, 4u64]
+    assert generic_jaro<u64>(a, b) == 0.0
+    assert generic_jaro_u64(a, b) == 0.0
+}
+
+test "jaro_diff_one_and_two" {
+    assert_delta(0.83, jaro("a", "ab"), 0.01)
+}
+
+test "jaro_diff_two_and_one" {
+    assert_delta(0.83, jaro("ab", "a"), 0.01)
+}
+
+test "jaro_diff_no_transposition" {
+    assert_delta(0.822, jaro("dwayne", "duane"), 0.001)
+}
+
+test "jaro_diff_with_transposition" {
+    assert_delta(0.944, jaro("martha", "marhta"), 0.001)
+    assert_delta(0.6, jaro("a jke", "jane a k"), 0.001)
+}
+
+test "jaro_names" {
+    assert_delta(0.392, jaro("Friedrich Nietzsche", "Jean-Paul Sartre"), 0.001)
+}
+
+// ===========================================================================
+// 3. Upstream `jaro_winkler` tests
+// ===========================================================================
+
+test "jaro_winkler_both_empty" {
+    assert jaro_winkler("", "") == 1.0
+}
+
+test "jaro_winkler_first_empty" {
+    assert jaro_winkler("", "jaro-winkler") == 0.0
+}
+
+test "jaro_winkler_second_empty" {
+    assert jaro_winkler("distance", "") == 0.0
+}
+
+test "jaro_winkler_same" {
+    assert jaro_winkler("Jaro-Winkler", "Jaro-Winkler") == 1.0
+}
+
+test "jaro_winkler_multibyte" {
+    assert_delta(0.89, jaro_winkler("testabctest", "testöঙ香test"), 0.001)
+    assert_delta(0.89, jaro_winkler("testöঙ香test", "testabctest"), 0.001)
+}
+
+test "jaro_winkler_diff_short" {
+    assert_delta(0.813, jaro_winkler("dixon", "dicksonx"), 0.001)
+    assert_delta(0.813, jaro_winkler("dicksonx", "dixon"), 0.001)
+}
+
+test "jaro_winkler_diff_one_character" {
+    assert jaro_winkler("a", "b") == 0.0
+}
+
+test "jaro_winkler_same_one_character" {
+    assert jaro_winkler("a", "a") == 1.0
+}
+
+test "jaro_winkler_diff_no_transposition" {
+    assert_delta(0.84, jaro_winkler("dwayne", "duane"), 0.001)
+}
+
+test "jaro_winkler_diff_with_transposition" {
+    assert_delta(0.961, jaro_winkler("martha", "marhta"), 0.001)
+    assert_delta(0.6, jaro_winkler("a jke", "jane a k"), 0.001)
+}
+
+test "jaro_winkler_names" {
+    assert_delta(0.452, jaro_winkler("Friedrich Nietzsche", "Fran-Paul Sartre"), 0.001)
+}
+
+test "jaro_winkler_long_prefix" {
+    assert_delta(0.866, jaro_winkler("cheeseburger", "cheese fries"), 0.001)
+}
+
+test "jaro_winkler_more_names" {
+    assert_delta(0.868, jaro_winkler("Thorkel", "Thorgier"), 0.001)
+}
+
+test "jaro_winkler_length_of_one" {
+    assert_delta(0.738, jaro_winkler("Dinsdale", "D"), 0.001)
+}
+
+test "jaro_winkler_very_long_prefix" {
+    assert_delta_5(
+        0.98519,
+        jaro_winkler("thequickbrownfoxjumpedoverx", "thequickbrownfoxjumpedovery"),
+    )
+}
+
+// ===========================================================================
+// 4. Upstream `levenshtein` & `normalized_levenshtein` tests
+// ===========================================================================
+
+test "levenshtein_empty" {
+    assert levenshtein("", "") == 0u64
+}
+
+test "levenshtein_same" {
+    assert levenshtein("levenshtein", "levenshtein") == 0u64
+}
+
+test "levenshtein_diff_short" {
+    assert levenshtein("kitten", "sitting") == 3u64
+}
+
+test "levenshtein_diff_with_space" {
+    assert levenshtein("hello, world", "bye, world") == 5u64
+}
+
+test "levenshtein_diff_multibyte" {
+    assert levenshtein("öঙ香", "abc") == 3u64
+    assert levenshtein("abc", "öঙ香") == 3u64
+}
+
+test "levenshtein_diff_longer" {
+    let a: str = "The quick brown fox jumped over the angry dog."
+    let b: str = "Lorem ipsum dolor sit amet, dicta latine an eam."
+    assert levenshtein(a, b) == 37u64
+}
+
+test "levenshtein_first_empty" {
+    assert levenshtein("", "sitting") == 7u64
+}
+
+test "levenshtein_second_empty" {
+    assert levenshtein("kitten", "") == 6u64
+}
+
+test "generic_levenshtein_doctest" {
+    let a: [u64; 3] = [1u64, 2u64, 3u64]
+    let b: [u64; 6] = [1u64, 2u64, 3u64, 4u64, 5u64, 6u64]
+    assert generic_levenshtein<u64>(a, b) == 3u64
+    assert generic_levenshtein_u64(a, b) == 3u64
+
+    let c: [u64; 3] = [0u64, 2u64, 5u64]
+    assert generic_levenshtein<u64>(a, c) == 2u64
+    assert generic_levenshtein_u64(a, c) == 2u64
+}
+
+test "normalized_levenshtein_all" {
+    assert_delta_5(0.57142, normalized_levenshtein("kitten", "sitting"))
+    assert_delta_5(1.0, normalized_levenshtein("", ""))
+    assert_delta_5(0.0, normalized_levenshtein("", "second"))
+    assert_delta_5(0.0, normalized_levenshtein("first", ""))
+    assert_delta_5(1.0, normalized_levenshtein("identical", "identical"))
+    assert normalized_levenshtein("", "") == 1.0
+    assert normalized_levenshtein("string", "string") == 1.0
+}
+
+// ===========================================================================
+// 5. Upstream `osa_distance` tests
+// ===========================================================================
+
+test "osa_distance_all_upstream" {
+    assert osa_distance("", "") == 0u64
+    assert osa_distance("damerau", "damerau") == 0u64
+    assert osa_distance("", "damerau") == 7u64
+    assert osa_distance("damerau", "") == 7u64
+    assert osa_distance("ca", "abc") == 3u64
+    assert osa_distance("ab", "bca") == 3u64
+    assert osa_distance("ac", "cba") == 3u64
+    assert osa_distance("damerau", "aderua") == 3u64
+    assert osa_distance("aderua", "damerau") == 3u64
+    assert osa_distance("öঙ香", "abc") == 3u64
+    assert osa_distance("abc", "öঙ香") == 3u64
+    assert osa_distance("damerau", "aderuaxyz") == 6u64
+    assert osa_distance("aderuaxyz", "damerau") == 6u64
+    assert osa_distance("Stewart", "Colbert") == 5u64
+    assert osa_distance("abcdefghijkl", "bacedfgihjlk") == 4u64
+    assert osa_distance(
+        "The quick brown fox jumped over the angry dog.",
+        "Lehem ipsum dolor sit amet, dicta latine an eam.",
+    ) == 36u64
+    assert osa_distance("foobar", "ofobar") == 1u64
+    assert osa_distance("specter", "spectre") == 1u64
+    assert osa_distance("a cat", "an abct") == 4u64
+}
+
+// ===========================================================================
+// 6. Upstream `damerau_levenshtein` & `normalized_damerau_levenshtein` tests
+// ===========================================================================
+
+test "damerau_levenshtein_all_upstream" {
+    assert damerau_levenshtein("", "") == 0u64
+    assert damerau_levenshtein("damerau", "damerau") == 0u64
+    assert damerau_levenshtein("", "damerau") == 7u64
+    assert damerau_levenshtein("damerau", "") == 7u64
+    assert damerau_levenshtein("ca", "abc") == 2u64
+    assert damerau_levenshtein("ab", "bca") == 2u64
+    assert damerau_levenshtein("ac", "cba") == 2u64
+    assert damerau_levenshtein("damerau", "aderua") == 3u64
+    assert damerau_levenshtein("aderua", "damerau") == 3u64
+    assert damerau_levenshtein("öঙ香", "abc") == 3u64
+    assert damerau_levenshtein("abc", "öঙ香") == 3u64
+    assert damerau_levenshtein("damerau", "aderuaxyz") == 6u64
+    assert damerau_levenshtein("aderuaxyz", "damerau") == 6u64
+    assert damerau_levenshtein("Stewart", "Colbert") == 5u64
+    assert damerau_levenshtein("abcdefghijkl", "bacedfgihjlk") == 4u64
+    assert damerau_levenshtein(
+        "The quick brown fox jumped over the angry dog.",
+        "Lehem ipsum dolor sit amet, dicta latine an eam.",
+    ) == 36u64
+    assert damerau_levenshtein("foobar", "ofobar") == 1u64
+    assert damerau_levenshtein("specter", "spectre") == 1u64
+    // Key distinction vs OSA ("a cat" vs "an abct" = 3 unrestricted vs 4 restricted)
+    assert damerau_levenshtein("a cat", "an abct") == 3u64
+
+    let ga: [u64; 2] = [1u64, 2u64]
+    let gb: [u64; 3] = [2u64, 3u64, 1u64]
+    assert generic_damerau_levenshtein<u64>(ga, gb) == 2u64
+    assert generic_damerau_levenshtein_u64(ga, gb) == 2u64
+}
+
+test "normalized_damerau_levenshtein_all_upstream" {
+    assert_delta_5(0.27272, normalized_damerau_levenshtein("levenshtein", "löwenbräu"))
+    assert_delta_5(1.0, normalized_damerau_levenshtein("", ""))
+    assert_delta_5(0.0, normalized_damerau_levenshtein("", "flower"))
+    assert_delta_5(0.0, normalized_damerau_levenshtein("tree", ""))
+    assert_delta_5(1.0, normalized_damerau_levenshtein("sunglasses", "sunglasses"))
+}
+
+// ===========================================================================
+// 7. Upstream `sorensen_dice` tests + Unicode whitespace & byte-length parity
+// ===========================================================================
+
+test "sorensen_dice_all_upstream" {
+    assert sorensen_dice("", "") == 1.0
+    assert sorensen_dice("", "a") == 0.0
+    assert sorensen_dice("french", "quebec") == 0.0
+    assert sorensen_dice("ferris", "ferris") == 1.0
+    assert sorensen_dice("feris", "ferris") == 0.8888888888888888
+
+    assert_delta_5(1.0, sorensen_dice("a", "a"))
+    assert_delta_5(0.0, sorensen_dice("a", "b"))
+    assert_delta_5(1.0, sorensen_dice("", ""))
+    assert_delta_5(0.0, sorensen_dice("a", ""))
+    assert_delta_5(0.0, sorensen_dice("", "a"))
+    assert_delta_5(1.0, sorensen_dice("apple event", "apple    event"))
+    assert_delta_5(0.90909, sorensen_dice("iphone", "iphone x"))
+    assert_delta_5(0.0, sorensen_dice("french", "quebec"))
+    assert_delta_5(1.0, sorensen_dice("france", "france"))
+    assert_delta_5(0.2, sorensen_dice("fRaNce", "france"))
+    assert_delta_5(0.8, sorensen_dice("healed", "sealed"))
+    assert_delta_5(0.78788, sorensen_dice("web applications", "applications of the web"))
+    assert sorensen_dice("web applications", "applications of the web") == 0.7878787878787878
+    assert_delta_5(
+        0.92,
+        sorensen_dice(
+            "this will have a typo somewhere",
+            "this will huve a typo somewhere",
+        ),
+    )
+    assert_delta_5(
+        0.60606,
+        sorensen_dice(
+            "Olive-green table for sale, in extremely good condition.",
+            "For sale: table in very good  condition, olive green in colour.",
+        ),
+    )
+    assert_delta_5(
+        0.25581,
+        sorensen_dice(
+            "Olive-green table for sale, in extremely good condition.",
+            "For sale: green Subaru Impreza, 210,000 miles",
+        ),
+    )
+    assert_delta_5(
+        0.14118,
+        sorensen_dice(
+            "Olive-green table for sale, in extremely good condition.",
+            "Wanted: mountain bike with at least 21 gears.",
+        ),
+    )
+    assert_delta_5(
+        0.77419,
+        sorensen_dice("this has one extra word", "this has one word"),
+    )
+}
+
+test "sorensen_dice_unicode_whitespace_and_multibyte_parity" {
+    // Unicode White_Space scalars stripped identically to Rust char::is_whitespace
+    assert sorensen_dice("   \t\n\r\u{00A0}\u{2003}\u{3000}", "") == 1.0
+    assert sorensen_dice("hello\u{00A0}world\u{3000}!", "hello world!") == 1.0
+    // U+200B ZERO WIDTH SPACE is NOT White_Space in Rust char::is_whitespace
+    assert sorensen_dice("a\u{200B}b", "ab") < 1.0
+    // Single multibyte chars: unequal -> 0.0, equal -> 1.0
+    assert sorensen_dice("é", "é") == 1.0
+    assert sorensen_dice("é", "ö") == 0.0
+    // Multi-byte UTF-8 byte-length denominator matching strsim 0.11.1 exactly:
+    // "café" = 5 bytes (3 bigrams), "café!" = 6 bytes (4 bigrams), inter = 3 -> 6.0 / (5 + 6 - 2) = 6.0 / 9.0
+    assert sorensen_dice("café", "café!") == 6.0 / 9.0
+    // Emoji & CJK
+    assert sorensen_dice("🚀🔥✨", "🚀🔥✨") == 1.0
+    assert sorensen_dice("東京 大阪", "東京大阪") == 1.0
+}
+
+// ===========================================================================
+// 8. Long Strings (>64, >128, >256) & Block Myers / Fallback Parity
+// ===========================================================================
+
+test "long_ascii_block_myers_and_fallbacks" {
+    // 100-char ASCII (exercises 2-word block Myers, stack OSA/DL/Jaro/Sorensen)
+    let a100: str = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz01"
+    let b100: str = "abcdeXghijklmnopqrstuvwxyz0123456789ABCDEFGHJIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnpqrstuvwxyz01"
+    assert levenshtein(a100, b100) == levenshtein_dp_u8(a100, b100)
+    assert osa_distance(a100, b100) == osa_dp_u8(a100, b100)
+    assert damerau_levenshtein(a100, b100) <= osa_distance(a100, b100)
+    assert jaro(a100, b100).to_bits() == jaro_u8_vec(a100, b100).to_bits()
+    assert sorensen_dice(a100, b100).to_bits() == sorensen_dice_sorted_fallback(a100, b100).to_bits()
+
+    // >270-char ASCII (exercises Vec DP fallbacks across every metric)
+    let a300: str = "$a100$a100$a100"
+    let b300: str = "$b100$a100$b100"
+    assert levenshtein(a300, b300) == levenshtein_dp_u8(a300, b300)
+    assert osa_distance(a300, b300) == osa_dp_u8(a300, b300)
+    assert damerau_levenshtein(a300, b300) <= osa_distance(a300, b300)
+    assert jaro(a300, b300).to_bits() == jaro_u8_vec(a300, b300).to_bits()
+    assert sorensen_dice(a300, b300).to_bits() == sorensen_dice_sorted_fallback(a300, b300).to_bits()
+}
+
+test "long_unicode_vec_fallbacks" {
+    let chunk_a: str = "café_résumé_東京_Привет_🚀_"
+    let chunk_b: str = "cafe_resumé_京東_Привeт_🎉_"
+    // 10 repetitions -> >180 scalars (exceeds 128 stack buffer -> exercises Vec fallbacks)
+    let ua: str = "$chunk_a$chunk_a$chunk_a$chunk_a$chunk_a$chunk_a$chunk_a$chunk_a$chunk_a$chunk_a"
+    let ub: str = "$chunk_b$chunk_a$chunk_b$chunk_a$chunk_a$chunk_b$chunk_a$chunk_a$chunk_b$chunk_a"
+    let va: Vec<u32> = decode_utf8_vec_u32(ua)
+    let vb: Vec<u32> = decode_utf8_vec_u32(ub)
+    assert va.len() > 150u64
+    assert levenshtein(ua, ub) == levenshtein_dp_u32(va.view_of(), vb.view_of())
+    assert osa_distance(ua, ub) == osa_dp_u32(va.view_of(), vb.view_of())
+    assert damerau_levenshtein(ua, ub) <= osa_distance(ua, ub)
+    assert jaro(ua, ub) > 0.75 && jaro(ua, ub) < 1.0
+    assert jaro_winkler(ua, ub) > jaro(ua, ub)
+    assert sorensen_dice(ua, ub).to_bits() == sorensen_dice_sorted_fallback(ua, ub).to_bits()
+}
+
+// ===========================================================================
+// 9. Generic Slice APIs (`[u8]`, `[u32]`, `[u64]`, `[T]`)
+// ===========================================================================
+
+test "generic_slice_variants_all" {
+    let b1: [u8; 5] = [0x00u8, 0xFFu8, 0x80u8, 0x41u8, 0x7Fu8]
+    let b2: [u8; 5] = [0x00u8, 0x80u8, 0xFFu8, 0x41u8, 0x7Eu8]
+    assert generic_hamming_u8(b1, b2)? == 3u64
+    assert generic_levenshtein_u8(b1, b2) == 3u64
+    assert generic_osa_distance_u8(b1, b2) == 2u64
+    assert generic_damerau_levenshtein_u8(b1, b2) == 2u64
+    assert generic_jaro_u8(b1, b2) > 0.5
+    assert generic_jaro_winkler_u8(b1, b2) >= generic_jaro_u8(b1, b2)
+
+    let u1: [u32; 4] = [0x1F680u32, 0x65E5u32, 0x672Cu32, 0x00E9u32]
+    let u2: [u32; 4] = [0x1F680u32, 0x672Cu32, 0x65E5u32, 0x0065u32]
+    assert generic_hamming_u32(u1, u2)? == 3u64
+    assert generic_levenshtein_u32(u1, u2) == 3u64
+    assert generic_osa_distance_u32(u1, u2) == 2u64
+    assert generic_damerau_levenshtein_u32(u1, u2) == 2u64
+    assert generic_jaro_u32(u1, u2) > 0.5
+    assert generic_jaro_winkler_u32(u1, u2) >= generic_jaro_u32(u1, u2)
+
+    let w1: [u64; 4] = [10u64, 20u64, 30u64, 40u64]
+    let w2: [u64; 4] = [10u64, 20u64, 40u64, 30u64]
+    assert generic_hamming_u64(w1, w2)? == 2u64
+    assert generic_levenshtein_u64(w1, w2) == 2u64
+    assert generic_osa_distance_u64(w1, w2) == 1u64
+    assert generic_damerau_levenshtein_u64(w1, w2) == 1u64
+    assert generic_jaro_u64(w1, w2) > 0.9
+    assert generic_jaro_winkler_u64(w1, w2) > generic_jaro_u64(w1, w2)
+
+    let s1: [str; 4] = ["alpha", "beta", "gamma", "delta"]
+    let s2: [str; 4] = ["alpha", "beta", "delta", "gamma"]
+    assert generic_hamming<str>(s1, s2)? == 2u64
+    assert generic_levenshtein<str>(s1, s2) == 2u64
+    assert generic_osa_distance<str>(s1, s2) == 1u64
+    assert generic_damerau_levenshtein<str>(s1, s2) == 1u64
+    assert generic_jaro<str>(s1, s2) > 0.9
+    assert generic_jaro_winkler<str>(s1, s2) > generic_jaro<str>(s1, s2)
+}
+
+// ===========================================================================
+// 10. `best_match`, `best_match_index`, and `top_k` Helpers
+// ===========================================================================
+
+test "best_match_and_top_k" {
+    let candidates: [str; 5] = ["banana", "sitting", "kittens", "mitten", "coffee"]
+    let empty: [str; 0] = []
+    assert best_match("kitten", empty, .JaroWinkler) == .None
+    assert best_match_index("kitten", empty, .NormalizedLevenshtein) is .None
+    assert top_k("kitten", empty, 3u64, .Jaro).len() == 0u64
+    assert top_k("kitten", candidates, 0u64, .Jaro).len() == 0u64
+
+    assert best_match("kitten", candidates, .JaroWinkler) == .Some("kittens")
+    let bm: Option<RankedMatch> = best_match_index("kitten", candidates, .NormalizedLevenshtein)
+    if bm is .Some(rm) {
+        assert rm.index == 2u64
+        assert rm.score > 0.85
+    } else {
+        assert false
+    }
+
+    let top3: Vec<RankedMatch> = top_k("kitten", candidates, 3u64, .NormalizedDamerauLevenshtein)
+    assert top3.len() == 3u64
+    assert top3[0u64].index == 2u64 // "kittens" (dist 1 / 7)
+    assert top3[1u64].index == 3u64 // "mitten"  (dist 1 / 6)
+    assert top3[0u64].score >= top3[1u64].score
+    assert top3[1u64].score >= top3[2u64].score
+
+    // Metric.score dispatches all 5 normalized metrics identically
+    assert Metric.Jaro.score("martha", "marhta") == jaro("martha", "marhta")
+    assert Metric.JaroWinkler.score("martha", "marhta") == jaro_winkler("martha", "marhta")
+    assert Metric.NormalizedLevenshtein.score("kitten", "sitting") == normalized_levenshtein("kitten", "sitting")
+    assert Metric.NormalizedDamerauLevenshtein.score("ac", "cba") == normalized_damerau_levenshtein("ac", "cba")
+    assert Metric.SorensenDice.score("healed", "sealed") == sorensen_dice("healed", "sealed")
+}

@@ -1,0 +1,1338 @@
+/// Optimal String Alignment (restricted Damerau-Levenshtein) and true
+/// unrestricted Damerau-Levenshtein (+ Normalized Damerau-Levenshtein) with
+/// full `strsim 0.11.1` semantic parity.
+///
+/// Optimizations:
+/// - Lossless common prefix/suffix stripping and symmetry normalization.
+/// - Hyyrö's 64-bit bit-parallel OSA (`m <= 64`, ASCII and Unicode, O(|b|), 0 alloc).
+/// - Zero-copy rotating 3-row stack DP for OSA (`65 <= m <= 256`, 0 alloc).
+/// - Zhao & Sahni linear-space unrestricted Damerau-Levenshtein with zero-copy
+///   ping-pong stack rows and direct `[i32; 128]` / 256-slot stack Unicode
+///   last-row tables (0 heap allocs up to 256 ASCII / 128 Unicode chars).
+namespace strsim
+
+// ===========================================================================
+// 1. Optimal String Alignment (`osa_distance`)
+// ===========================================================================
+
+/// Reference 3-row rotating OSA DP over `[u8]` (`b.len() <= 256` zero-alloc,
+/// `Vec<u64>` fallback for longer slices). Also used as oracle in tests.
+@overflow(wrap)
+priv fn osa_dp_step_u8(
+    a_char: u8,
+    prev_a_char: u8,
+    i: u64,
+    b: [u8],
+    prev2: [u64],
+    prev1: [u64],
+    mut curr: [u64],
+) {
+    let blen: u64 = b.len()
+    curr[0u64] = i + 1u64
+    let prev_b_char: u8 = 0u8
+    let j: u64 = 0u64
+    while j < blen {
+        let b_char: u8 = b[j]
+        let cost: u64 = if a_char == b_char { 0u64 } else { 1u64 }
+        let d: u64 = min3_u64(curr[j] + 1u64, prev1[j + 1u64] + 1u64, prev1[j] + cost)
+        let d2: u64 = if i > 0u64 && j > 0u64 && a_char != b_char && a_char == prev_b_char && b_char == prev_a_char {
+            min_u64(d, prev2[j - 1u64] + 1u64)
+        } else {
+            d
+        }
+        curr[j + 1u64] = d2
+        prev_b_char = b_char
+        j += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn osa_dp_u8(a: [u8], b: [u8]) -> u64 {
+    let alen: u64 = a.len()
+    let blen: u64 = b.len()
+    if alen == 0u64 { return blen }
+    if blen == 0u64 { return alen }
+    if blen <= 256u64 {
+        let r0: [u64; 257] = [0u64; 257]
+        let r1: [u64; 257] = [0u64; 257]
+        let r2: [u64; 257] = [0u64; 257]
+        let k: u64 = 0u64
+        while k <= blen {
+            r0[k] = k
+            r1[k] = k
+            k += 1u64
+        }
+        let prev_a: u8 = 0u8
+        let i: u64 = 0u64
+        let phase: u64 = 0u64
+        while i < alen {
+            let ca: u8 = a[i]
+            if phase == 0u64 {
+                osa_dp_step_u8(ca, prev_a, i, b, r0, r1, mut r2)
+                phase = 1u64
+            } else if phase == 1u64 {
+                osa_dp_step_u8(ca, prev_a, i, b, r1, r2, mut r0)
+                phase = 2u64
+            } else {
+                osa_dp_step_u8(ca, prev_a, i, b, r2, r0, mut r1)
+                phase = 0u64
+            }
+            prev_a = ca
+            i += 1u64
+        }
+        return if phase == 0u64 {
+            r1[blen]
+        } else if phase == 1u64 {
+            r2[blen]
+        } else {
+            r0[blen]
+        }
+    }
+    let r0: Vec<u64> = Vec.with_capacity(blen + 1u64)
+    let r1: Vec<u64> = Vec.with_capacity(blen + 1u64)
+    let r2: Vec<u64> = Vec.with_capacity(blen + 1u64)
+    let k: u64 = 0u64
+    while k <= blen {
+        r0.push(k)
+        r1.push(k)
+        r2.push(0u64)
+        k += 1u64
+    }
+    let prev_a: u8 = 0u8
+    let i: u64 = 0u64
+    let phase: u64 = 0u64
+    while i < alen {
+        let ca: u8 = a[i]
+        if phase == 0u64 {
+            osa_dp_step_u8(ca, prev_a, i, b, r0.view_of(), r1.view_of(), mut r2.slice_mut(0u64, blen + 1u64))
+            phase = 1u64
+        } else if phase == 1u64 {
+            osa_dp_step_u8(ca, prev_a, i, b, r1.view_of(), r2.view_of(), mut r0.slice_mut(0u64, blen + 1u64))
+            phase = 2u64
+        } else {
+            osa_dp_step_u8(ca, prev_a, i, b, r2.view_of(), r0.view_of(), mut r1.slice_mut(0u64, blen + 1u64))
+            phase = 0u64
+        }
+        prev_a = ca
+        i += 1u64
+    }
+    if phase == 0u64 {
+        r1[blen]
+    } else if phase == 1u64 {
+        r2[blen]
+    } else {
+        r0[blen]
+    }
+}
+
+@overflow(wrap)
+priv fn osa_dp_step_u32(
+    a_char: u32,
+    prev_a_char: u32,
+    i: u64,
+    b: [u32],
+    prev2: [u64],
+    prev1: [u64],
+    mut curr: [u64],
+) {
+    let blen: u64 = b.len()
+    curr[0u64] = i + 1u64
+    let prev_b_char: u32 = 0u32
+    let j: u64 = 0u64
+    while j < blen {
+        let b_char: u32 = b[j]
+        let cost: u64 = if a_char == b_char { 0u64 } else { 1u64 }
+        let d: u64 = min3_u64(curr[j] + 1u64, prev1[j + 1u64] + 1u64, prev1[j] + cost)
+        let d2: u64 = if i > 0u64 && j > 0u64 && a_char != b_char && a_char == prev_b_char && b_char == prev_a_char {
+            min_u64(d, prev2[j - 1u64] + 1u64)
+        } else {
+            d
+        }
+        curr[j + 1u64] = d2
+        prev_b_char = b_char
+        j += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn osa_dp_u32(a: [u32], b: [u32]) -> u64 {
+    let alen: u64 = a.len()
+    let blen: u64 = b.len()
+    if alen == 0u64 { return blen }
+    if blen == 0u64 { return alen }
+    if blen <= 256u64 {
+        let r0: [u64; 257] = [0u64; 257]
+        let r1: [u64; 257] = [0u64; 257]
+        let r2: [u64; 257] = [0u64; 257]
+        let k: u64 = 0u64
+        while k <= blen {
+            r0[k] = k
+            r1[k] = k
+            k += 1u64
+        }
+        let prev_a: u32 = 0u32
+        let i: u64 = 0u64
+        let phase: u64 = 0u64
+        while i < alen {
+            let ca: u32 = a[i]
+            if phase == 0u64 {
+                osa_dp_step_u32(ca, prev_a, i, b, r0, r1, mut r2)
+                phase = 1u64
+            } else if phase == 1u64 {
+                osa_dp_step_u32(ca, prev_a, i, b, r1, r2, mut r0)
+                phase = 2u64
+            } else {
+                osa_dp_step_u32(ca, prev_a, i, b, r2, r0, mut r1)
+                phase = 0u64
+            }
+            prev_a = ca
+            i += 1u64
+        }
+        return if phase == 0u64 {
+            r1[blen]
+        } else if phase == 1u64 {
+            r2[blen]
+        } else {
+            r0[blen]
+        }
+    }
+    let r0: Vec<u64> = Vec.with_capacity(blen + 1u64)
+    let r1: Vec<u64> = Vec.with_capacity(blen + 1u64)
+    let r2: Vec<u64> = Vec.with_capacity(blen + 1u64)
+    let k: u64 = 0u64
+    while k <= blen {
+        r0.push(k)
+        r1.push(k)
+        r2.push(0u64)
+        k += 1u64
+    }
+    let prev_a: u32 = 0u32
+    let i: u64 = 0u64
+    let phase: u64 = 0u64
+    while i < alen {
+        let ca: u32 = a[i]
+        if phase == 0u64 {
+            osa_dp_step_u32(ca, prev_a, i, b, r0.view_of(), r1.view_of(), mut r2.slice_mut(0u64, blen + 1u64))
+            phase = 1u64
+        } else if phase == 1u64 {
+            osa_dp_step_u32(ca, prev_a, i, b, r1.view_of(), r2.view_of(), mut r0.slice_mut(0u64, blen + 1u64))
+            phase = 2u64
+        } else {
+            osa_dp_step_u32(ca, prev_a, i, b, r2.view_of(), r0.view_of(), mut r1.slice_mut(0u64, blen + 1u64))
+            phase = 0u64
+        }
+        prev_a = ca
+        i += 1u64
+    }
+    if phase == 0u64 {
+        r1[blen]
+    } else if phase == 1u64 {
+        r2[blen]
+    } else {
+        r0[blen]
+    }
+}
+
+/// Hyyrö's (2003) 64-bit bit-parallel OSA distance for ASCII `a`
+/// (`1 <= a.len() <= 64`) against ASCII `b` of any length. Zero heap allocs.
+@overflow(wrap)
+priv fn osa_hyyro_ascii64(a: [u8], b: [u8]) -> u64 {
+    let m: u64 = a.len()
+    let n: u64 = b.len()
+    let peq: [u64; 128] = [0u64; 128]
+    let i: u64 = 0u64
+    while i < m {
+        let c: u64 = (a[i] & 0x7Fu8).to_u64()
+        peq[c] = peq[c] | (1u64 << i)
+        i += 1u64
+    }
+    let pv: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    let mv: u64 = 0u64
+    let d0: u64 = 0u64
+    let eq_prev: u64 = 0u64
+    let score: u64 = m
+    let high_bit: u64 = 1u64 << (m - 1u64)
+
+    let j: u64 = 0u64
+    while j < n {
+        let eq: u64 = peq[(b[j] & 0x7Fu8).to_u64()]
+        let trans: u64 = ((~d0 & eq) << 1u64) & eq_prev
+        let d0_in: u64 = eq | trans
+        d0 = (((d0_in & pv) + pv) ^ pv) | d0_in | mv
+        let hp: u64 = mv | ~(d0 | pv)
+        let hm: u64 = pv & d0
+        if (hp & high_bit) != 0u64 {
+            score += 1u64
+        } else if (hm & high_bit) != 0u64 {
+            score -= 1u64
+        }
+        let hp_s: u64 = (hp << 1u64) | 1u64
+        let hm_s: u64 = hm << 1u64
+        pv = hm_s | ~(d0 | hp_s)
+        mv = hp_s & d0
+        eq_prev = eq
+        j += 1u64
+    }
+    score
+}
+
+/// Hyyrö's (2003) 64-bit bit-parallel OSA distance for arbitrary `[u8]` (`1 <= a.len() <= 64`).
+@overflow(wrap)
+priv fn osa_hyyro_u8_64(a: [u8], b: [u8]) -> u64 {
+    let m: u64 = a.len()
+    let n: u64 = b.len()
+    let peq: [u64; 256] = [0u64; 256]
+    let i: u64 = 0u64
+    while i < m {
+        let c: u64 = a[i].to_u64()
+        peq[c] = peq[c] | (1u64 << i)
+        i += 1u64
+    }
+    let pv: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    let mv: u64 = 0u64
+    let d0: u64 = 0u64
+    let eq_prev: u64 = 0u64
+    let score: u64 = m
+    let high_bit: u64 = 1u64 << (m - 1u64)
+
+    let j: u64 = 0u64
+    while j < n {
+        let eq: u64 = peq[b[j].to_u64()]
+        let trans: u64 = ((~d0 & eq) << 1u64) & eq_prev
+        let d0_in: u64 = eq | trans
+        d0 = (((d0_in & pv) + pv) ^ pv) | d0_in | mv
+        let hp: u64 = mv | ~(d0 | pv)
+        let hm: u64 = pv & d0
+        if (hp & high_bit) != 0u64 {
+            score += 1u64
+        } else if (hm & high_bit) != 0u64 {
+            score -= 1u64
+        }
+        let hp_s: u64 = (hp << 1u64) | 1u64
+        let hm_s: u64 = hm << 1u64
+        pv = hm_s | ~(d0 | hp_s)
+        mv = hp_s & d0
+        eq_prev = eq
+        j += 1u64
+    }
+    score
+}
+
+/// Hyyrö's (2003) 64-bit bit-parallel OSA distance for Unicode `[u32]` (`1 <= a.len() <= 64`).
+@overflow(wrap)
+priv fn osa_hyyro_u32_64(a: [u32], b: [u32]) -> u64 {
+    let m: u64 = a.len()
+    let n: u64 = b.len()
+    let ascii_peq: [u64; 128] = [0u64; 128]
+    let extra_k: [u32; 64] = [0u32; 64]
+    let extra_v: [u64; 64] = [0u64; 64]
+    let extra_len: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < m {
+        let ch: u32 = a[i]
+        let bit: u64 = 1u64 << i
+        if ch < 128u32 {
+            let idx: u64 = ch.to_u64()
+            ascii_peq[idx] = ascii_peq[idx] | bit
+        } else {
+            let k: u64 = 0u64
+            let found: bool = false
+            while k < extra_len {
+                if extra_k[k] == ch {
+                    extra_v[k] = extra_v[k] | bit
+                    found = true
+                    break
+                }
+                k += 1u64
+            }
+            if !found {
+                extra_k[extra_len] = ch
+                extra_v[extra_len] = bit
+                extra_len += 1u64
+            }
+        }
+        i += 1u64
+    }
+
+    let pv: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    let mv: u64 = 0u64
+    let d0: u64 = 0u64
+    let eq_prev: u64 = 0u64
+    let score: u64 = m
+    let high_bit: u64 = 1u64 << (m - 1u64)
+
+    let j: u64 = 0u64
+    while j < n {
+        let ch: u32 = b[j]
+        let eq: u64 = 0u64
+        if ch < 128u32 {
+            eq = ascii_peq[ch.to_u64()]
+        } else {
+            let k: u64 = 0u64
+            while k < extra_len {
+                if extra_k[k] == ch {
+                    eq = extra_v[k]
+                    break
+                }
+                k += 1u64
+            }
+        }
+        let trans: u64 = ((~d0 & eq) << 1u64) & eq_prev
+        let d0_in: u64 = eq | trans
+        d0 = (((d0_in & pv) + pv) ^ pv) | d0_in | mv
+        let hp: u64 = mv | ~(d0 | pv)
+        let hm: u64 = pv & d0
+        if (hp & high_bit) != 0u64 {
+            score += 1u64
+        } else if (hm & high_bit) != 0u64 {
+            score -= 1u64
+        }
+        let hp_s: u64 = (hp << 1u64) | 1u64
+        let hm_s: u64 = hm << 1u64
+        pv = hm_s | ~(d0 | hp_s)
+        mv = hp_s & d0
+        eq_prev = eq
+        j += 1u64
+    }
+    score
+}
+
+@overflow(wrap)
+priv fn osa_ascii(a: [u8], b: [u8]) -> u64 {
+    let (p, ae, be): (u64, u64, u64) = strip_common_u8(a, b)
+    let sa: [u8] = a[p..ae]
+    let sb: [u8] = b[p..be]
+    let alen: u64 = sa.len()
+    let blen: u64 = sb.len()
+    if alen == 0u64 { return blen }
+    if blen == 0u64 { return alen }
+    let (pat, txt): ([u8], [u8]) = if alen <= blen { (sa, sb) } else { (sb, sa) }
+    let m: u64 = pat.len()
+    let n: u64 = txt.len()
+    if m == 1u64 {
+        let needle: u8 = pat[0u64]
+        let j: u64 = 0u64
+        while j < n {
+            if txt[j] == needle { return n - 1u64 }
+            j += 1u64
+        }
+        return n
+    }
+    if m <= 64u64 {
+        return osa_hyyro_ascii64(pat, txt)
+    }
+    osa_dp_u8(txt, pat)
+}
+
+@overflow(wrap)
+priv fn osa_u32_core(a: [u32], b: [u32]) -> u64 {
+    let (p, ae, be): (u64, u64, u64) = strip_common_u32(a, b)
+    let sa: [u32] = a[p..ae]
+    let sb: [u32] = b[p..be]
+    let alen: u64 = sa.len()
+    let blen: u64 = sb.len()
+    if alen == 0u64 { return blen }
+    if blen == 0u64 { return alen }
+    let (pat, txt): ([u32], [u32]) = if alen <= blen { (sa, sb) } else { (sb, sa) }
+    let m: u64 = pat.len()
+    let n: u64 = txt.len()
+    if m == 1u64 {
+        let needle: u32 = pat[0u64]
+        let j: u64 = 0u64
+        while j < n {
+            if txt[j] == needle { return n - 1u64 }
+            j += 1u64
+        }
+        return n
+    }
+    if m <= 64u64 {
+        return osa_hyyro_u32_64(pat, txt)
+    }
+    osa_dp_u32(txt, pat)
+}
+
+/// Zero-copy UTF-8 byte-slice variant of [[osa_distance]].
+pub fn osa_distance_utf8(ab: [u8], bb: [u8]) -> u64 {
+    if ab.len() == 0u64 {
+        return utf8_char_count(bb)
+    }
+    if bb.len() == 0u64 {
+        return utf8_char_count(ab)
+    }
+    if std.bytes.is_ascii(ab) && std.bytes.is_ascii(bb) {
+        return osa_ascii(ab, bb)
+    }
+    let buf_a: [u32; 128] = [0u32; 128]
+    let buf_b: [u32; 128] = [0u32; 128]
+    let (la, oka): (u64, bool) = decode_utf8_into_u32(ab, mut buf_a)
+    if oka {
+        let (lb, okb): (u64, bool) = decode_utf8_into_u32(bb, mut buf_b)
+        if okb {
+            return osa_u32_core(buf_a[0u64..la], buf_b[0u64..lb])
+        }
+    }
+    let va: Vec<u32> = decode_utf8_vec_u32(ab)
+    let vb: Vec<u32> = decode_utf8_vec_u32(bb)
+    osa_u32_core(va.view_of(), vb.view_of())
+}
+
+/// Optimal String Alignment distance (restricted Damerau-Levenshtein: adjacent
+/// transpositions are allowed, but no substring may be edited more than once).
+@inline
+pub fn osa_distance(a: str, b: str) -> u64 {
+    osa_distance_utf8(a, b)
+}
+
+/// Optimal String Alignment distance over arbitrary `[T]` slices.
+pub fn generic_osa_distance<T: std.Eq>(a: [T], b: [T]) -> u64 {
+    let (p, ae, be): (u64, u64, u64) = strip_common_generic<T>(a, b)
+    let sa: [T] = a[p..ae]
+    let sb: [T] = b[p..be]
+    let alen: u64 = sa.len()
+    let blen: u64 = sb.len()
+    if alen == 0u64 { return blen }
+    if blen == 0u64 { return alen }
+    let (outer, inner): ([T], [T]) = if blen <= alen { (sa, sb) } else { (sb, sa) }
+    let olen: u64 = outer.len()
+    let ilen: u64 = inner.len()
+    let r0: Vec<u64> = Vec.with_capacity(ilen + 1u64)
+    let r1: Vec<u64> = Vec.with_capacity(ilen + 1u64)
+    let r2: Vec<u64> = Vec.with_capacity(ilen + 1u64)
+    let k: u64 = 0u64
+    while k <= ilen {
+        r0.push(k)
+        r1.push(k)
+        r2.push(0u64)
+        k += 1u64
+    }
+    let i: u64 = 0u64
+    let phase: u64 = 0u64
+    while i < olen {
+        if phase == 0u64 {
+            r2[0u64] = i + 1u64
+            let j: u64 = 0u64
+            while j < ilen {
+                let cost: u64 = if outer[i] == inner[j] { 0u64 } else { 1u64 }
+                let d: u64 = min3_u64(r2[j] + 1u64, r1[j + 1u64] + 1u64, r1[j] + cost)
+                let d2: u64 = if i > 0u64 && j > 0u64 && outer[i] != inner[j] && outer[i] == inner[j - 1u64] && inner[j] == outer[i - 1u64] {
+                    min_u64(d, r0[j - 1u64] + 1u64)
+                } else {
+                    d
+                }
+                r2[j + 1u64] = d2
+                j += 1u64
+            }
+            phase = 1u64
+        } else if phase == 1u64 {
+            r0[0u64] = i + 1u64
+            let j: u64 = 0u64
+            while j < ilen {
+                let cost: u64 = if outer[i] == inner[j] { 0u64 } else { 1u64 }
+                let d: u64 = min3_u64(r0[j] + 1u64, r2[j + 1u64] + 1u64, r2[j] + cost)
+                let d2: u64 = if i > 0u64 && j > 0u64 && outer[i] != inner[j] && outer[i] == inner[j - 1u64] && inner[j] == outer[i - 1u64] {
+                    min_u64(d, r1[j - 1u64] + 1u64)
+                } else {
+                    d
+                }
+                r0[j + 1u64] = d2
+                j += 1u64
+            }
+            phase = 2u64
+        } else {
+            r1[0u64] = i + 1u64
+            let j: u64 = 0u64
+            while j < ilen {
+                let cost: u64 = if outer[i] == inner[j] { 0u64 } else { 1u64 }
+                let d: u64 = min3_u64(r1[j] + 1u64, r0[j + 1u64] + 1u64, r0[j] + cost)
+                let d2: u64 = if i > 0u64 && j > 0u64 && outer[i] != inner[j] && outer[i] == inner[j - 1u64] && inner[j] == outer[i - 1u64] {
+                    min_u64(d, r2[j - 1u64] + 1u64)
+                } else {
+                    d
+                }
+                r1[j + 1u64] = d2
+                j += 1u64
+            }
+            phase = 0u64
+        }
+        i += 1u64
+    }
+    if phase == 0u64 {
+        r1[ilen]
+    } else if phase == 1u64 {
+        r2[ilen]
+    } else {
+        r0[ilen]
+    }
+}
+
+/// Bit-parallel OSA distance over arbitrary `[u8]` slices.
+@overflow(wrap)
+pub fn generic_osa_distance_u8(a: [u8], b: [u8]) -> u64 {
+    let (p, ae, be): (u64, u64, u64) = strip_common_u8(a, b)
+    let sa: [u8] = a[p..ae]
+    let sb: [u8] = b[p..be]
+    let alen: u64 = sa.len()
+    let blen: u64 = sb.len()
+    if alen == 0u64 { return blen }
+    if blen == 0u64 { return alen }
+    let (pat, txt): ([u8], [u8]) = if alen <= blen { (sa, sb) } else { (sb, sa) }
+    if pat.len() <= 64u64 {
+        return osa_hyyro_u8_64(pat, txt)
+    }
+    osa_dp_u8(txt, pat)
+}
+
+/// Bit-parallel OSA distance over `[u32]` slices.
+pub fn generic_osa_distance_u32(a: [u32], b: [u32]) -> u64 {
+    osa_u32_core(a, b)
+}
+
+/// Bit-parallel OSA distance over `[u64]` slices.
+@overflow(wrap)
+pub fn generic_osa_distance_u64(a: [u64], b: [u64]) -> u64 {
+    let (p, ae, be): (u64, u64, u64) = strip_common_u64(a, b)
+    let sa: [u64] = a[p..ae]
+    let sb: [u64] = b[p..be]
+    let alen: u64 = sa.len()
+    let blen: u64 = sb.len()
+    if alen == 0u64 { return blen }
+    if blen == 0u64 { return alen }
+    let (pat, txt): ([u64], [u64]) = if alen <= blen { (sa, sb) } else { (sb, sa) }
+    let m: u64 = pat.len()
+    let n: u64 = txt.len()
+    if m <= 64u64 {
+        let keys: [u64; 64] = [0u64; 64]
+        let masks: [u64; 64] = [0u64; 64]
+        let klen: u64 = 0u64
+        let i: u64 = 0u64
+        while i < m {
+            let v: u64 = pat[i]
+            let bit: u64 = 1u64 << i
+            let k: u64 = 0u64
+            let found: bool = false
+            while k < klen {
+                if keys[k] == v {
+                    masks[k] = masks[k] | bit
+                    found = true
+                    break
+                }
+                k += 1u64
+            }
+            if !found {
+                keys[klen] = v
+                masks[klen] = bit
+                klen += 1u64
+            }
+            i += 1u64
+        }
+        let pv: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+        let mv: u64 = 0u64
+        let d0: u64 = 0u64
+        let eq_prev: u64 = 0u64
+        let score: u64 = m
+        let high_bit: u64 = 1u64 << (m - 1u64)
+        let j: u64 = 0u64
+        while j < n {
+            let v: u64 = txt[j]
+            let eq: u64 = 0u64
+            let k: u64 = 0u64
+            while k < klen {
+                if keys[k] == v {
+                    eq = masks[k]
+                    break
+                }
+                k += 1u64
+            }
+            let trans: u64 = ((~d0 & eq) << 1u64) & eq_prev
+            let d0_in: u64 = eq | trans
+            d0 = (((d0_in & pv) + pv) ^ pv) | d0_in | mv
+            let hp: u64 = mv | ~(d0 | pv)
+            let hm: u64 = pv & d0
+            if (hp & high_bit) != 0u64 {
+                score += 1u64
+            } else if (hm & high_bit) != 0u64 {
+                score -= 1u64
+            }
+            let hp_s: u64 = (hp << 1u64) | 1u64
+            let hm_s: u64 = hm << 1u64
+            pv = hm_s | ~(d0 | hp_s)
+            mv = hp_s & d0
+            eq_prev = eq
+            j += 1u64
+        }
+        return score
+    }
+    generic_osa_distance<u64>(txt, pat)
+}
+
+// ===========================================================================
+// 2. True Unrestricted Damerau-Levenshtein (Zhao & Sahni Linear-Space)
+// ===========================================================================
+
+/// One outer row `i` (`1 <= i <= len1`) of Zhao & Sahni's linear-space
+/// Damerau-Levenshtein algorithm over ASCII bytes, using zero-copy ping-pong
+/// rows `(r_prev, mut r_curr)` where `r_curr` initially holds row `i - 2`.
+@inline
+@overflow(wrap)
+priv fn dl_step_ascii_i32(
+    ch1: u8,
+    i: i32,
+    b: [u8],
+    max_val: i32,
+    last_row_id: [i32],
+    r_prev: [i32],
+    mut r_curr: [i32],
+    mut fr: [i32],
+) {
+    let blen: u64 = b.len()
+    let last_col_id: i32 = -1i32
+    let last_i2l1: i32 = r_curr[1u64]
+    r_curr[1u64] = i
+    let t: i32 = max_val
+
+    let j: u64 = 1u64
+    while j <= blen {
+        let ch2: u8 = b[j - 1u64]
+        let diag: i32 = r_prev[j] + (if ch1 == ch2 { 0i32 } else { 1i32 })
+        let left: i32 = r_curr[j] + 1i32
+        let up: i32 = r_prev[j + 1u64] + 1i32
+        let temp: i32 = min3_i32(diag, left, up)
+
+        if ch1 == ch2 {
+            last_col_id = j.to_i32()
+            fr[j + 1u64] = r_prev[j - 1u64]
+            t = last_i2l1
+        } else {
+            let k: i32 = last_row_id[(ch2 & 0x7Fu8).to_u64()]
+            let l: i32 = last_col_id
+            let ji: i32 = j.to_i32()
+            if ji - l == 1i32 {
+                let transpose: i32 = fr[j + 1u64] + (i - k)
+                temp = min_i32(temp, transpose)
+            } else if i - k == 1i32 {
+                let transpose: i32 = t + (ji - l)
+                temp = min_i32(temp, transpose)
+            }
+        }
+        last_i2l1 = r_curr[j + 1u64]
+        r_curr[j + 1u64] = temp
+        j += 1u64
+    }
+}
+
+/// Zero-alloc ASCII Zhao-Sahni Damerau-Levenshtein for `b.len() <= 64` and
+/// `a.len() <= 1_000_000` (compact 792 B stack rows for L1 locality).
+@overflow(wrap)
+priv fn dl_ascii_stack64(a: [u8], b: [u8]) -> u64 {
+    let alen: u64 = a.len()
+    let blen: u64 = b.len()
+    let max_val: i32 = (max_u64(alen, blen) + 1u64).to_i32()
+    let size: u64 = blen + 2u64
+
+    let last_row_id: [i32; 128] = [-1i32; 128]
+    let fr: [i32; 66] = [max_val; 66]
+    let r0: [i32; 66] = [max_val; 66]
+    let r1: [i32; 66] = [max_val; 66]
+
+    let k: u64 = 1u64
+    while k < size {
+        r0[k] = (k - 1u64).to_i32()
+        k += 1u64
+    }
+
+    let i: u64 = 1u64
+    while i <= alen {
+        let ch1: u8 = a[i - 1u64]
+        if (i & 1u64) == 1u64 {
+            dl_step_ascii_i32(ch1, i.to_i32(), b, max_val, last_row_id, r0, mut r1, mut fr)
+        } else {
+            dl_step_ascii_i32(ch1, i.to_i32(), b, max_val, last_row_id, r1, mut r0, mut fr)
+        }
+        last_row_id[(ch1 & 0x7Fu8).to_u64()] = i.to_i32()
+        i += 1u64
+    }
+
+    let res: i32 = if (alen & 1u64) == 1u64 { r1[blen + 1u64] } else { r0[blen + 1u64] }
+    res.to_u64()
+}
+
+/// Zero-alloc ASCII Zhao-Sahni Damerau-Levenshtein for `65 <= b.len() <= 256`
+/// and `a.len() <= 1_000_000`.
+@overflow(wrap)
+priv fn dl_ascii_stack256(a: [u8], b: [u8]) -> u64 {
+    let alen: u64 = a.len()
+    let blen: u64 = b.len()
+    let max_val: i32 = (max_u64(alen, blen) + 1u64).to_i32()
+    let size: u64 = blen + 2u64
+
+    let last_row_id: [i32; 128] = [-1i32; 128]
+    let fr: [i32; 258] = [max_val; 258]
+    let r0: [i32; 258] = [max_val; 258]
+    let r1: [i32; 258] = [max_val; 258]
+
+    let k: u64 = 1u64
+    while k < size {
+        r0[k] = (k - 1u64).to_i32()
+        k += 1u64
+    }
+
+    let i: u64 = 1u64
+    while i <= alen {
+        let ch1: u8 = a[i - 1u64]
+        if (i & 1u64) == 1u64 {
+            dl_step_ascii_i32(ch1, i.to_i32(), b, max_val, last_row_id, r0, mut r1, mut fr)
+        } else {
+            dl_step_ascii_i32(ch1, i.to_i32(), b, max_val, last_row_id, r1, mut r0, mut fr)
+        }
+        last_row_id[(ch1 & 0x7Fu8).to_u64()] = i.to_i32()
+        i += 1u64
+    }
+
+    let res: i32 = if (alen & 1u64) == 1u64 { r1[blen + 1u64] } else { r0[blen + 1u64] }
+    res.to_u64()
+}
+
+/// Arbitrary-length `[u8]` Zhao-Sahni Damerau-Levenshtein fallback (`Vec<i64>`).
+@cold
+@overflow(wrap)
+priv fn dl_u8_vec(a: [u8], b: [u8]) -> u64 {
+    let alen: u64 = a.len()
+    let blen: u64 = b.len()
+    let max_val: i64 = (max_u64(alen, blen) + 1u64).to_i64()
+    let size: u64 = blen + 2u64
+
+    let last_row_id: [i64; 256] = [-1i64; 256]
+    let fr: Vec<i64> = Vec.filled(size, max_val)
+    let r0: Vec<i64> = Vec.with_capacity(size)
+    let r1: Vec<i64> = Vec.filled(size, max_val)
+    r0.push(max_val)
+    let k: u64 = 0u64
+    while k <= blen {
+        r0.push(k.to_i64())
+        k += 1u64
+    }
+
+    let i: u64 = 1u64
+    while i <= alen {
+        let ch1: u8 = a[i - 1u64]
+        let ii: i64 = i.to_i64()
+        if (i & 1u64) == 1u64 {
+            let last_col_id: i64 = -1i64
+            let last_i2l1: i64 = r1[1u64]
+            r1[1u64] = ii
+            let t: i64 = max_val
+            let j: u64 = 1u64
+            while j <= blen {
+                let ch2: u8 = b[j - 1u64]
+                let diag: i64 = r0[j] + (if ch1 == ch2 { 0i64 } else { 1i64 })
+                let left: i64 = r1[j] + 1i64
+                let up: i64 = r0[j + 1u64] + 1i64
+                let temp: i64 = min3_i64(diag, left, up)
+                if ch1 == ch2 {
+                    last_col_id = j.to_i64()
+                    fr[j + 1u64] = r0[j - 1u64]
+                    t = last_i2l1
+                } else {
+                    let lk: i64 = last_row_id[ch2.to_u64()]
+                    let ll: i64 = last_col_id
+                    let ji: i64 = j.to_i64()
+                    if ji - ll == 1i64 {
+                        temp = min_i64(temp, fr[j + 1u64] + (ii - lk))
+                    } else if ii - lk == 1i64 {
+                        temp = min_i64(temp, t + (ji - ll))
+                    }
+                }
+                last_i2l1 = r1[j + 1u64]
+                r1[j + 1u64] = temp
+                j += 1u64
+            }
+        } else {
+            let last_col_id: i64 = -1i64
+            let last_i2l1: i64 = r0[1u64]
+            r0[1u64] = ii
+            let t: i64 = max_val
+            let j: u64 = 1u64
+            while j <= blen {
+                let ch2: u8 = b[j - 1u64]
+                let diag: i64 = r1[j] + (if ch1 == ch2 { 0i64 } else { 1i64 })
+                let left: i64 = r0[j] + 1i64
+                let up: i64 = r1[j + 1u64] + 1i64
+                let temp: i64 = min3_i64(diag, left, up)
+                if ch1 == ch2 {
+                    last_col_id = j.to_i64()
+                    fr[j + 1u64] = r1[j - 1u64]
+                    t = last_i2l1
+                } else {
+                    let lk: i64 = last_row_id[ch2.to_u64()]
+                    let ll: i64 = last_col_id
+                    let ji: i64 = j.to_i64()
+                    if ji - ll == 1i64 {
+                        temp = min_i64(temp, fr[j + 1u64] + (ii - lk))
+                    } else if ii - lk == 1i64 {
+                        temp = min_i64(temp, t + (ji - ll))
+                    }
+                }
+                last_i2l1 = r0[j + 1u64]
+                r0[j + 1u64] = temp
+                j += 1u64
+            }
+        }
+        last_row_id[ch1.to_u64()] = ii
+        i += 1u64
+    }
+
+    let res: i64 = if (alen & 1u64) == 1u64 { r1[blen + 1u64] } else { r0[blen + 1u64] }
+    res.to_u64()
+}
+
+/// Lookup in the stack hybrid ASCII + 256-slot open-addressed Unicode table.
+@inline(always)
+@overflow(wrap)
+priv fn dl_u32_ht_get(ascii_tbl: [i32], ht_keys: [u32], ht_vals: [i32], ch: u32) -> i32 {
+    if ch < 128u32 {
+        return ascii_tbl[ch.to_u64()]
+    }
+    let slot: u64 = ((ch.to_u64() * 0x9E37_79B9u64) >> 24u64) & 255u64
+    while ht_keys[slot] != 0u32 && ht_keys[slot] != ch {
+        slot = (slot + 1u64) & 255u64
+    }
+    if ht_keys[slot] == ch { ht_vals[slot] } else { -1i32 }
+}
+
+/// Insert/update in the stack hybrid ASCII + 256-slot open-addressed Unicode table.
+@inline(always)
+@overflow(wrap)
+priv fn dl_u32_ht_set(mut ascii_tbl: [i32], mut ht_keys: [u32], mut ht_vals: [i32], ch: u32, val: i32) {
+    if ch < 128u32 {
+        ascii_tbl[ch.to_u64()] = val
+        return ()
+    }
+    let slot: u64 = ((ch.to_u64() * 0x9E37_79B9u64) >> 24u64) & 255u64
+    while ht_keys[slot] != 0u32 && ht_keys[slot] != ch {
+        slot = (slot + 1u64) & 255u64
+    }
+    ht_keys[slot] = ch
+    ht_vals[slot] = val
+}
+
+@inline
+@overflow(wrap)
+priv fn dl_step_u32_stack(
+    ch1: u32,
+    i: i32,
+    b: [u32],
+    max_val: i32,
+    ascii_tbl: [i32],
+    ht_keys: [u32],
+    ht_vals: [i32],
+    r_prev: [i32],
+    mut r_curr: [i32],
+    mut fr: [i32],
+) {
+    let blen: u64 = b.len()
+    let last_col_id: i32 = -1i32
+    let last_i2l1: i32 = r_curr[1u64]
+    r_curr[1u64] = i
+    let t: i32 = max_val
+
+    let j: u64 = 1u64
+    while j <= blen {
+        let ch2: u32 = b[j - 1u64]
+        let diag: i32 = r_prev[j] + (if ch1 == ch2 { 0i32 } else { 1i32 })
+        let left: i32 = r_curr[j] + 1i32
+        let up: i32 = r_prev[j + 1u64] + 1i32
+        let temp: i32 = min3_i32(diag, left, up)
+
+        if ch1 == ch2 {
+            last_col_id = j.to_i32()
+            fr[j + 1u64] = r_prev[j - 1u64]
+            t = last_i2l1
+        } else {
+            let k: i32 = dl_u32_ht_get(ascii_tbl, ht_keys, ht_vals, ch2)
+            let l: i32 = last_col_id
+            let ji: i32 = j.to_i32()
+            if ji - l == 1i32 {
+                let transpose: i32 = fr[j + 1u64] + (i - k)
+                temp = min_i32(temp, transpose)
+            } else if i - k == 1i32 {
+                let transpose: i32 = t + (ji - l)
+                temp = min_i32(temp, transpose)
+            }
+        }
+        last_i2l1 = r_curr[j + 1u64]
+        r_curr[j + 1u64] = temp
+        j += 1u64
+    }
+}
+
+/// Zero-alloc Unicode `[u32]` Zhao-Sahni Damerau-Levenshtein for
+/// `a.len() <= 128 && b.len() <= 128`.
+@overflow(wrap)
+priv fn dl_u32_stack128(a: [u32], b: [u32]) -> u64 {
+    let alen: u64 = a.len()
+    let blen: u64 = b.len()
+    let max_val: i32 = (max_u64(alen, blen) + 1u64).to_i32()
+    let size: u64 = blen + 2u64
+
+    let ascii_tbl: [i32; 128] = [-1i32; 128]
+    let ht_keys: [u32; 256] = [0u32; 256]
+    let ht_vals: [i32; 256] = [-1i32; 256]
+    let fr: [i32; 130] = [max_val; 130]
+    let r0: [i32; 130] = [max_val; 130]
+    let r1: [i32; 130] = [max_val; 130]
+
+    let k: u64 = 1u64
+    while k < size {
+        r0[k] = (k - 1u64).to_i32()
+        k += 1u64
+    }
+
+    let i: u64 = 1u64
+    while i <= alen {
+        let ch1: u32 = a[i - 1u64]
+        if (i & 1u64) == 1u64 {
+            dl_step_u32_stack(ch1, i.to_i32(), b, max_val, ascii_tbl, ht_keys, ht_vals, r0, mut r1, mut fr)
+        } else {
+            dl_step_u32_stack(ch1, i.to_i32(), b, max_val, ascii_tbl, ht_keys, ht_vals, r1, mut r0, mut fr)
+        }
+        dl_u32_ht_set(mut ascii_tbl, mut ht_keys, mut ht_vals, ch1, i.to_i32())
+        i += 1u64
+    }
+
+    let res: i32 = if (alen & 1u64) == 1u64 { r1[blen + 1u64] } else { r0[blen + 1u64] }
+    res.to_u64()
+}
+
+/// Arbitrary-length `[u32]` Zhao-Sahni Damerau-Levenshtein fallback (`Vec<i64>` + `Map`).
+@cold
+@overflow(wrap)
+priv fn dl_u32_vec(a: [u32], b: [u32]) -> u64 {
+    let alen: u64 = a.len()
+    let blen: u64 = b.len()
+    let max_val: i64 = (max_u64(alen, blen) + 1u64).to_i64()
+    let size: u64 = blen + 2u64
+
+    let ascii_tbl: [i64; 256] = [-1i64; 256]
+    let hi_map: Map<u32, i64> = Map.new()
+    let fr: Vec<i64> = Vec.filled(size, max_val)
+    let r0: Vec<i64> = Vec.with_capacity(size)
+    let r1: Vec<i64> = Vec.filled(size, max_val)
+    r0.push(max_val)
+    let k: u64 = 0u64
+    while k <= blen {
+        r0.push(k.to_i64())
+        k += 1u64
+    }
+
+    let i: u64 = 1u64
+    while i <= alen {
+        let ch1: u32 = a[i - 1u64]
+        let ii: i64 = i.to_i64()
+        if (i & 1u64) == 1u64 {
+            let last_col_id: i64 = -1i64
+            let last_i2l1: i64 = r1[1u64]
+            r1[1u64] = ii
+            let t: i64 = max_val
+            let j: u64 = 1u64
+            while j <= blen {
+                let ch2: u32 = b[j - 1u64]
+                let diag: i64 = r0[j] + (if ch1 == ch2 { 0i64 } else { 1i64 })
+                let left: i64 = r1[j] + 1i64
+                let up: i64 = r0[j + 1u64] + 1i64
+                let temp: i64 = min3_i64(diag, left, up)
+                if ch1 == ch2 {
+                    last_col_id = j.to_i64()
+                    fr[j + 1u64] = r0[j - 1u64]
+                    t = last_i2l1
+                } else {
+                    let lk: i64 = if ch2 < 256u32 {
+                        ascii_tbl[ch2.to_u64()]
+                    } else {
+                        hi_map.lookup(ch2) ?? -1i64
+                    }
+                    let ll: i64 = last_col_id
+                    let ji: i64 = j.to_i64()
+                    if ji - ll == 1i64 {
+                        temp = min_i64(temp, fr[j + 1u64] + (ii - lk))
+                    } else if ii - lk == 1i64 {
+                        temp = min_i64(temp, t + (ji - ll))
+                    }
+                }
+                last_i2l1 = r1[j + 1u64]
+                r1[j + 1u64] = temp
+                j += 1u64
+            }
+        } else {
+            let last_col_id: i64 = -1i64
+            let last_i2l1: i64 = r0[1u64]
+            r0[1u64] = ii
+            let t: i64 = max_val
+            let j: u64 = 1u64
+            while j <= blen {
+                let ch2: u32 = b[j - 1u64]
+                let diag: i64 = r1[j] + (if ch1 == ch2 { 0i64 } else { 1i64 })
+                let left: i64 = r0[j] + 1i64
+                let up: i64 = r1[j + 1u64] + 1i64
+                let temp: i64 = min3_i64(diag, left, up)
+                if ch1 == ch2 {
+                    last_col_id = j.to_i64()
+                    fr[j + 1u64] = r1[j - 1u64]
+                    t = last_i2l1
+                } else {
+                    let lk: i64 = if ch2 < 256u32 {
+                        ascii_tbl[ch2.to_u64()]
+                    } else {
+                        hi_map.lookup(ch2) ?? -1i64
+                    }
+                    let ll: i64 = last_col_id
+                    let ji: i64 = j.to_i64()
+                    if ji - ll == 1i64 {
+                        temp = min_i64(temp, fr[j + 1u64] + (ii - lk))
+                    } else if ii - lk == 1i64 {
+                        temp = min_i64(temp, t + (ji - ll))
+                    }
+                }
+                last_i2l1 = r0[j + 1u64]
+                r0[j + 1u64] = temp
+                j += 1u64
+            }
+        }
+        if ch1 < 256u32 {
+            ascii_tbl[ch1.to_u64()] = ii
+        } else {
+            hi_map.insert(ch1, ii)
+        }
+        i += 1u64
+    }
+
+    let res: i64 = if (alen & 1u64) == 1u64 { r1[blen + 1u64] } else { r0[blen + 1u64] }
+    res.to_u64()
+}
+
+@overflow(wrap)
+priv fn damerau_ascii(a: [u8], b: [u8]) -> u64 {
+    let (p, ae, be): (u64, u64, u64) = strip_common_u8(a, b)
+    let sa: [u8] = a[p..ae]
+    let sb: [u8] = b[p..be]
+    let alen: u64 = sa.len()
+    let blen: u64 = sb.len()
+    if alen == 0u64 { return blen }
+    if blen == 0u64 { return alen }
+    // Symmetry: place shorter slice as inner row `sb2`.
+    let (s1, s2): ([u8], [u8]) = if alen >= blen { (sa, sb) } else { (sb, sa) }
+    let l1: u64 = s1.len()
+    let l2: u64 = s2.len()
+    if l2 == 1u64 {
+        let needle: u8 = s2[0u64]
+        let i: u64 = 0u64
+        while i < l1 {
+            if s1[i] == needle { return l1 - 1u64 }
+            i += 1u64
+        }
+        return l1
+    }
+    if l1 <= 1_000_000u64 {
+        if l2 <= 64u64 {
+            return dl_ascii_stack64(s1, s2)
+        }
+        if l2 <= 256u64 {
+            return dl_ascii_stack256(s1, s2)
+        }
+    }
+    dl_u8_vec(s1, s2)
+}
+
+@overflow(wrap)
+priv fn damerau_u32_core(a: [u32], b: [u32]) -> u64 {
+    let (p, ae, be): (u64, u64, u64) = strip_common_u32(a, b)
+    let sa: [u32] = a[p..ae]
+    let sb: [u32] = b[p..be]
+    let alen: u64 = sa.len()
+    let blen: u64 = sb.len()
+    if alen == 0u64 { return blen }
+    if blen == 0u64 { return alen }
+    let (s1, s2): ([u32], [u32]) = if alen >= blen { (sa, sb) } else { (sb, sa) }
+    let l1: u64 = s1.len()
+    let l2: u64 = s2.len()
+    if l2 == 1u64 {
+        let needle: u32 = s2[0u64]
+        let i: u64 = 0u64
+        while i < l1 {
+            if s1[i] == needle { return l1 - 1u64 }
+            i += 1u64
+        }
+        return l1
+    }
+    if l1 <= 128u64 && l2 <= 128u64 {
+        return dl_u32_stack128(s1, s2)
+    }
+    dl_u32_vec(s1, s2)
+}
+
+@overflow(wrap)
+priv fn damerau_utf8_with_lens(ab: [u8], bb: [u8]) -> (u64, u64, u64) {
+    let an: u64 = ab.len()
+    let bn: u64 = bb.len()
+    if an == 0u64 {
+        let clb: u64 = utf8_char_count(bb)
+        return (clb, 0u64, clb)
+    }
+    if bn == 0u64 {
+        let cla: u64 = utf8_char_count(ab)
+        return (cla, cla, 0u64)
+    }
+    if std.bytes.is_ascii(ab) && std.bytes.is_ascii(bb) {
+        return (damerau_ascii(ab, bb), an, bn)
+    }
+    let buf_a: [u32; 128] = [0u32; 128]
+    let buf_b: [u32; 128] = [0u32; 128]
+    let (la, oka): (u64, bool) = decode_utf8_into_u32(ab, mut buf_a)
+    if oka {
+        let (lb, okb): (u64, bool) = decode_utf8_into_u32(bb, mut buf_b)
+        if okb {
+            return (damerau_u32_core(buf_a[0u64..la], buf_b[0u64..lb]), la, lb)
+        }
+    }
+    let va: Vec<u32> = decode_utf8_vec_u32(ab)
+    let vb: Vec<u32> = decode_utf8_vec_u32(bb)
+    let la_v: u64 = va.len()
+    let lb_v: u64 = vb.len()
+    (damerau_u32_core(va.view_of(), vb.view_of()), la_v, lb_v)
+}
+
+/// Zero-copy UTF-8 byte-slice variant of [[damerau_levenshtein]].
+pub fn damerau_levenshtein_utf8(ab: [u8], bb: [u8]) -> u64 {
+    if ab.len() == 0u64 {
+        return utf8_char_count(bb)
+    }
+    if bb.len() == 0u64 {
+        return utf8_char_count(ab)
+    }
+    if std.bytes.is_ascii(ab) && std.bytes.is_ascii(bb) {
+        return damerau_ascii(ab, bb)
+    }
+    let (dist, _, _): (u64, u64, u64) = damerau_utf8_with_lens(ab, bb)
+    dist
+}
+
+/// Zero-copy UTF-8 byte-slice variant of [[normalized_damerau_levenshtein]].
+pub fn normalized_damerau_levenshtein_utf8(ab: [u8], bb: [u8]) -> f64 {
+    if ab.len() == 0u64 && bb.len() == 0u64 {
+        return 1.0
+    }
+    let (dist, la, lb): (u64, u64, u64) = damerau_utf8_with_lens(ab, bb)
+    let max_len: u64 = max_u64(la, lb)
+    1.0 - dist.to_f64() / max_len.to_f64()
+}
+
+/// True unrestricted Damerau-Levenshtein distance (substrings may be edited an
+/// unlimited number of times, satisfying the triangle inequality).
+@inline
+pub fn damerau_levenshtein(a: str, b: str) -> u64 {
+    damerau_levenshtein_utf8(a, b)
+}
+
+/// Normalized unrestricted Damerau-Levenshtein similarity in `0.0..=1.0`,
+/// where `1.0` means identical strings (exact `strsim 0.11.1` formula).
+@inline
+pub fn normalized_damerau_levenshtein(a: str, b: str) -> f64 {
+    normalized_damerau_levenshtein_utf8(a, b)
+}
+
+/// Classic 2D-grid Lowrance-Wagner unrestricted Damerau-Levenshtein over
+/// arbitrary `[T]` slices (`strsim 0.11.1` `generic_damerau_levenshtein` parity).
+/// Also serves as an independent oracle for Zhao-Sahni property tests.
+pub fn generic_damerau_levenshtein<T: std.Eq + std.Hash + std.Clone>(a_elems: [T], b_elems: [T]) -> u64 {
+    let a_len: u64 = a_elems.len()
+    let b_len: u64 = b_elems.len()
+    if a_len == 0u64 { return b_len }
+    if b_len == 0u64 { return a_len }
+
+    let width: u64 = a_len + 2u64
+    let distances: Vec<u64> = Vec.filled((a_len + 2u64) * (b_len + 2u64), 0u64)
+    let max_distance: u64 = a_len + b_len
+    distances[0u64] = max_distance
+
+    let i0: u64 = 0u64
+    while i0 <= a_len {
+        distances[i0 + 1u64] = max_distance
+        distances[width + (i0 + 1u64)] = i0
+        i0 += 1u64
+    }
+    let j0: u64 = 0u64
+    while j0 <= b_len {
+        distances[(j0 + 1u64) * width] = max_distance
+        distances[(j0 + 1u64) * width + 1u64] = j0
+        j0 += 1u64
+    }
+
+    let elems: Map<T, u64> = Map.new()
+
+    let i: u64 = 1u64
+    while i <= a_len {
+        let db: u64 = 0u64
+        let j: u64 = 1u64
+        while j <= b_len {
+            let k: u64 = elems.lookup(b_elems[j - 1u64]) ?? 0u64
+            let ins: u64 = distances[(j + 1u64) * width + i] + 1u64
+            let del: u64 = distances[j * width + (i + 1u64)] + 1u64
+            let trans: u64 = distances[db * width + k] + (i - k - 1u64) + 1u64 + (j - db - 1u64)
+            let sub: u64 = distances[j * width + i] + 1u64
+            if a_elems[i - 1u64] == b_elems[j - 1u64] {
+                db = j
+                sub -= 1u64
+            }
+            let m1: u64 = min_u64(sub, ins)
+            let m2: u64 = min_u64(del, trans)
+            distances[(j + 1u64) * width + (i + 1u64)] = min_u64(m1, m2)
+            j += 1u64
+        }
+        elems.insert(a_elems[i - 1u64].clone(), i)
+        i += 1u64
+    }
+
+    distances[(b_len + 1u64) * width + (a_len + 1u64)]
+}
+
+/// Unrestricted Damerau-Levenshtein distance over arbitrary `[u8]` byte slices.
+@overflow(wrap)
+pub fn generic_damerau_levenshtein_u8(a: [u8], b: [u8]) -> u64 {
+    let (p, ae, be): (u64, u64, u64) = strip_common_u8(a, b)
+    let sa: [u8] = a[p..ae]
+    let sb: [u8] = b[p..be]
+    let alen: u64 = sa.len()
+    let blen: u64 = sb.len()
+    if alen == 0u64 { return blen }
+    if blen == 0u64 { return alen }
+    let (s1, s2): ([u8], [u8]) = if alen >= blen { (sa, sb) } else { (sb, sa) }
+    if s2.len() == 1u64 {
+        let needle: u8 = s2[0u64]
+        let i: u64 = 0u64
+        while i < s1.len() {
+            if s1[i] == needle { return s1.len() - 1u64 }
+            i += 1u64
+        }
+        return s1.len()
+    }
+    if std.bytes.is_ascii(s1) && std.bytes.is_ascii(s2) && s1.len() <= 1_000_000u64 {
+        if s2.len() <= 64u64 {
+            return dl_ascii_stack64(s1, s2)
+        }
+        if s2.len() <= 256u64 {
+            return dl_ascii_stack256(s1, s2)
+        }
+    }
+    dl_u8_vec(s1, s2)
+}
+
+/// Unrestricted Damerau-Levenshtein distance over `[u32]` slices.
+pub fn generic_damerau_levenshtein_u32(a: [u32], b: [u32]) -> u64 {
+    damerau_u32_core(a, b)
+}
+
+/// Unrestricted Damerau-Levenshtein distance over `[u64]` slices.
+pub fn generic_damerau_levenshtein_u64(a: [u64], b: [u64]) -> u64 {
+    let (p, ae, be): (u64, u64, u64) = strip_common_u64(a, b)
+    generic_damerau_levenshtein<u64>(a[p..ae], b[p..be])
+}

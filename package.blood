@@ -1,0 +1,16 @@
+/// Pure Blood string similarity & edit-distance library (`strsim`) with full
+/// semantic parity against `strsim 0.11.1` (`rapidfuzz/strsim-rs`, MIT):
+/// Hamming, Levenshtein (Myers 64-bit & multi-word bit-parallel), Normalized
+/// Levenshtein, Optimal String Alignment (Hyyrö 64-bit bit-parallel OSA),
+/// unrestricted Damerau-Levenshtein (Zhao-Sahni linear space), Normalized
+/// Damerau-Levenshtein, Jaro & Jaro-Winkler (bit-parallel matching & TZCNT
+/// transposition counting), Sørensen-Dice (zero-alloc stack bigram multiset),
+/// generic slice APIs (`[T]`, `[u8]`, `[u32]`, `[u64]`), and `best_match`/`top_k`.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "strsim"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

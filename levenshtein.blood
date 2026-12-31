@@ -1,0 +1,656 @@
+/// Levenshtein and Normalized Levenshtein metrics (`strsim 0.11.1` parity).
+///
+/// Uses lossless common prefix/suffix stripping, Myers' 64-bit bit-parallel
+/// algorithm (single-word `m <= 64` for both ASCII and Unicode, plus 2-word
+/// and 4-word block Myers for `65 <= m <= 256` on ASCII/bytes), single-row
+/// stack-buffered DP for `m <= 256`, and `Vec<u64>` DP fallback for arbitrarily
+/// long inputs.
+namespace strsim
+
+// ---------------------------------------------------------------------------
+// Reference Classic Single-Row DP (Used for >256 Fallback & Oracle Tests)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn levenshtein_dp_u8(a: [u8], b: [u8]) -> u64 {
+    let alen: u64 = a.len()
+    let blen: u64 = b.len()
+    if alen == 0u64 { return blen }
+    if blen == 0u64 { return alen }
+    if blen <= 256u64 {
+        let row: [u64; 256] = [0u64; 256]
+        let k: u64 = 0u64
+        while k < blen {
+            row[k] = k + 1u64
+            k += 1u64
+        }
+        let result: u64 = blen
+        let i: u64 = 0u64
+        while i < alen {
+            let ca: u8 = a[i]
+            result = i + 1u64
+            let prev_diag: u64 = i
+            let j: u64 = 0u64
+            while j < blen {
+                let cost: u64 = if ca == b[j] { 0u64 } else { 1u64 }
+                let sub: u64 = prev_diag + cost
+                prev_diag = row[j]
+                result = min3_u64(result + 1u64, sub, prev_diag + 1u64)
+                row[j] = result
+                j += 1u64
+            }
+            i += 1u64
+        }
+        return result
+    }
+    let row: Vec<u64> = Vec.with_capacity(blen)
+    let k: u64 = 0u64
+    while k < blen {
+        row.push(k + 1u64)
+        k += 1u64
+    }
+    let result: u64 = blen
+    let i: u64 = 0u64
+    while i < alen {
+        let ca: u8 = a[i]
+        result = i + 1u64
+        let prev_diag: u64 = i
+        let j: u64 = 0u64
+        while j < blen {
+            let cost: u64 = if ca == b[j] { 0u64 } else { 1u64 }
+            let sub: u64 = prev_diag + cost
+            prev_diag = row[j]
+            result = min3_u64(result + 1u64, sub, prev_diag + 1u64)
+            row[j] = result
+            j += 1u64
+        }
+        i += 1u64
+    }
+    result
+}
+
+@overflow(wrap)
+priv fn levenshtein_dp_u32(a: [u32], b: [u32]) -> u64 {
+    let alen: u64 = a.len()
+    let blen: u64 = b.len()
+    if alen == 0u64 { return blen }
+    if blen == 0u64 { return alen }
+    if blen <= 256u64 {
+        let row: [u64; 256] = [0u64; 256]
+        let k: u64 = 0u64
+        while k < blen {
+            row[k] = k + 1u64
+            k += 1u64
+        }
+        let result: u64 = blen
+        let i: u64 = 0u64
+        while i < alen {
+            let ca: u32 = a[i]
+            result = i + 1u64
+            let prev_diag: u64 = i
+            let j: u64 = 0u64
+            while j < blen {
+                let cost: u64 = if ca == b[j] { 0u64 } else { 1u64 }
+                let sub: u64 = prev_diag + cost
+                prev_diag = row[j]
+                result = min3_u64(result + 1u64, sub, prev_diag + 1u64)
+                row[j] = result
+                j += 1u64
+            }
+            i += 1u64
+        }
+        return result
+    }
+    let row: Vec<u64> = Vec.with_capacity(blen)
+    let k: u64 = 0u64
+    while k < blen {
+        row.push(k + 1u64)
+        k += 1u64
+    }
+    let result: u64 = blen
+    let i: u64 = 0u64
+    while i < alen {
+        let ca: u32 = a[i]
+        result = i + 1u64
+        let prev_diag: u64 = i
+        let j: u64 = 0u64
+        while j < blen {
+            let cost: u64 = if ca == b[j] { 0u64 } else { 1u64 }
+            let sub: u64 = prev_diag + cost
+            prev_diag = row[j]
+            result = min3_u64(result + 1u64, sub, prev_diag + 1u64)
+            row[j] = result
+            j += 1u64
+        }
+        i += 1u64
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Myers' 64-Bit Bit-Parallel Levenshtein (ASCII, Arbitrary Byte, Unicode)
+// ---------------------------------------------------------------------------
+
+/// Myers' 64-bit bit-parallel Levenshtein for ASCII `a` (`1 <= a.len() <= 64`)
+/// against ASCII `b` of any length. Zero heap allocations, O(|b|) time.
+@overflow(wrap)
+priv fn levenshtein_myers_ascii64(a: [u8], b: [u8]) -> u64 {
+    let m: u64 = a.len()
+    let n: u64 = b.len()
+    let peq: [u64; 128] = [0u64; 128]
+    let i: u64 = 0u64
+    while i < m {
+        let c: u64 = (a[i] & 0x7Fu8).to_u64()
+        peq[c] = peq[c] | (1u64 << i)
+        i += 1u64
+    }
+    let pv: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    let mv: u64 = 0u64
+    let score: u64 = m
+    let high_bit: u64 = 1u64 << (m - 1u64)
+    let j: u64 = 0u64
+    while j < n {
+        let eq: u64 = peq[(b[j] & 0x7Fu8).to_u64()]
+        let xv: u64 = eq | mv
+        let xh: u64 = (((eq & pv) + pv) ^ pv) | eq
+        let ph: u64 = mv | ~(xh | pv)
+        let mh: u64 = pv & xh
+        if (ph & high_bit) != 0u64 {
+            score += 1u64
+        } else if (mh & high_bit) != 0u64 {
+            score -= 1u64
+        }
+        let ph_s: u64 = (ph << 1u64) | 1u64
+        let mh_s: u64 = mh << 1u64
+        pv = mh_s | ~(xv | ph_s)
+        mv = ph_s & xv
+        j += 1u64
+    }
+    score
+}
+
+/// Myers' 64-bit bit-parallel Levenshtein for arbitrary `[u8]` (`1 <= a.len() <= 64`).
+@overflow(wrap)
+priv fn levenshtein_myers_u8_64(a: [u8], b: [u8]) -> u64 {
+    let m: u64 = a.len()
+    let n: u64 = b.len()
+    let peq: [u64; 256] = [0u64; 256]
+    let i: u64 = 0u64
+    while i < m {
+        let c: u64 = a[i].to_u64()
+        peq[c] = peq[c] | (1u64 << i)
+        i += 1u64
+    }
+    let pv: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    let mv: u64 = 0u64
+    let score: u64 = m
+    let high_bit: u64 = 1u64 << (m - 1u64)
+    let j: u64 = 0u64
+    while j < n {
+        let eq: u64 = peq[b[j].to_u64()]
+        let xv: u64 = eq | mv
+        let xh: u64 = (((eq & pv) + pv) ^ pv) | eq
+        let ph: u64 = mv | ~(xh | pv)
+        let mh: u64 = pv & xh
+        if (ph & high_bit) != 0u64 {
+            score += 1u64
+        } else if (mh & high_bit) != 0u64 {
+            score -= 1u64
+        }
+        let ph_s: u64 = (ph << 1u64) | 1u64
+        let mh_s: u64 = mh << 1u64
+        pv = mh_s | ~(xv | ph_s)
+        mv = ph_s & xv
+        j += 1u64
+    }
+    score
+}
+
+/// Multi-word (2..4 word) block Myers Levenshtein for ASCII `a` (`65 <= a.len() <= 256`)
+/// against ASCII `b` of any length. Zero heap allocations, O(words * |b|) time.
+@overflow(wrap)
+priv fn levenshtein_myers_ascii_block(a: [u8], b: [u8]) -> u64 {
+    let m: u64 = a.len()
+    let n: u64 = b.len()
+    let words: u64 = (m + 63u64) >> 6u64
+    // peq[w * 128 + ch] holds the 64-bit mask for block `w` (`w < 4`).
+    let peq: [u64; 512] = [0u64; 512]
+    let i: u64 = 0u64
+    while i < m {
+        let w: u64 = i >> 6u64
+        let bit: u64 = i & 63u64
+        let idx: u64 = (w << 7u64) + (a[i] & 0x7Fu8).to_u64()
+        peq[idx] = peq[idx] | (1u64 << bit)
+        i += 1u64
+    }
+
+    let pv: [u64; 4] = [
+        0xFFFF_FFFF_FFFF_FFFFu64,
+        0xFFFF_FFFF_FFFF_FFFFu64,
+        0xFFFF_FFFF_FFFF_FFFFu64,
+        0xFFFF_FFFF_FFFF_FFFFu64,
+    ]
+    let mv: [u64; 4] = [0u64; 4]
+    let last_w: u64 = words - 1u64
+    let last_high: u64 = 1u64 << ((m - 1u64) & 63u64)
+    let score: u64 = m
+
+    let j: u64 = 0u64
+    while j < n {
+        let ch: u64 = (b[j] & 0x7Fu8).to_u64()
+        // hin: +1 = positive carry, 0 = zero, -1 = negative carry.
+        let hin: i64 = 1i64
+        let w: u64 = 0u64
+        while w < words {
+            let eq0: u64 = peq[(w << 7u64) + ch]
+            let pvw: u64 = pv[w]
+            let mvw: u64 = mv[w]
+            let xv: u64 = eq0 | mvw
+            let eq: u64 = if hin < 0i64 { eq0 | 1u64 } else { eq0 }
+            let xh: u64 = (((eq & pvw) + pvw) ^ pvw) | eq
+            let ph: u64 = mvw | ~(xh | pvw)
+            let mh: u64 = pvw & xh
+            let hb: u64 = if w == last_w { last_high } else { 0x8000_0000_0000_0000u64 }
+            let hout: i64 = if (ph & hb) != 0u64 {
+                1i64
+            } else if (mh & hb) != 0u64 {
+                -1i64
+            } else {
+                0i64
+            }
+            let ph_s: u64 = if hin > 0i64 { (ph << 1u64) | 1u64 } else { ph << 1u64 }
+            let mh_s: u64 = if hin < 0i64 { (mh << 1u64) | 1u64 } else { mh << 1u64 }
+            pv[w] = mh_s | ~(xv | ph_s)
+            mv[w] = ph_s & xv
+            hin = hout
+            w += 1u64
+        }
+        if hin > 0i64 {
+            score += 1u64
+        } else if hin < 0i64 {
+            score -= 1u64
+        }
+        j += 1u64
+    }
+    score
+}
+
+/// Myers' 64-bit bit-parallel Levenshtein for Unicode `[u32]` (`1 <= a.len() <= 64`)
+/// against `[u32]` of any length. Uses a zero-alloc hybrid ASCII `[u64; 128]` +
+/// compact stack table (`<= 64` non-ASCII scalars).
+@overflow(wrap)
+priv fn levenshtein_myers_u32_64(a: [u32], b: [u32]) -> u64 {
+    let m: u64 = a.len()
+    let n: u64 = b.len()
+    let ascii_peq: [u64; 128] = [0u64; 128]
+    let extra_k: [u32; 64] = [0u32; 64]
+    let extra_v: [u64; 64] = [0u64; 64]
+    let extra_len: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < m {
+        let ch: u32 = a[i]
+        let bit: u64 = 1u64 << i
+        if ch < 128u32 {
+            let idx: u64 = ch.to_u64()
+            ascii_peq[idx] = ascii_peq[idx] | bit
+        } else {
+            let k: u64 = 0u64
+            let found: bool = false
+            while k < extra_len {
+                if extra_k[k] == ch {
+                    extra_v[k] = extra_v[k] | bit
+                    found = true
+                    break
+                }
+                k += 1u64
+            }
+            if !found {
+                extra_k[extra_len] = ch
+                extra_v[extra_len] = bit
+                extra_len += 1u64
+            }
+        }
+        i += 1u64
+    }
+
+    let pv: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    let mv: u64 = 0u64
+    let score: u64 = m
+    let high_bit: u64 = 1u64 << (m - 1u64)
+
+    let j: u64 = 0u64
+    while j < n {
+        let ch: u32 = b[j]
+        let eq: u64 = 0u64
+        if ch < 128u32 {
+            eq = ascii_peq[ch.to_u64()]
+        } else {
+            let k: u64 = 0u64
+            while k < extra_len {
+                if extra_k[k] == ch {
+                    eq = extra_v[k]
+                    break
+                }
+                k += 1u64
+            }
+        }
+        let xv: u64 = eq | mv
+        let xh: u64 = (((eq & pv) + pv) ^ pv) | eq
+        let ph: u64 = mv | ~(xh | pv)
+        let mh: u64 = pv & xh
+        if (ph & high_bit) != 0u64 {
+            score += 1u64
+        } else if (mh & high_bit) != 0u64 {
+            score -= 1u64
+        }
+        let ph_s: u64 = (ph << 1u64) | 1u64
+        let mh_s: u64 = mh << 1u64
+        pv = mh_s | ~(xv | ph_s)
+        mv = ph_s & xv
+        j += 1u64
+    }
+    score
+}
+
+/// Core Levenshtein on guaranteed-ASCII `[u8]` slices.
+@overflow(wrap)
+priv fn levenshtein_ascii(a: [u8], b: [u8]) -> u64 {
+    let (p, ae, be): (u64, u64, u64) = strip_common_u8(a, b)
+    let sa: [u8] = a[p..ae]
+    let sb: [u8] = b[p..be]
+    let alen: u64 = sa.len()
+    let blen: u64 = sb.len()
+    if alen == 0u64 { return blen }
+    if blen == 0u64 { return alen }
+    // Ensure `shorter <= longer` so Myers pattern fits in the smallest width.
+    let (pat, txt): ([u8], [u8]) = if alen <= blen { (sa, sb) } else { (sb, sa) }
+    let m: u64 = pat.len()
+    let n: u64 = txt.len()
+    if m == 1u64 {
+        let needle: u8 = pat[0u64]
+        let j: u64 = 0u64
+        while j < n {
+            if txt[j] == needle {
+                return n - 1u64
+            }
+            j += 1u64
+        }
+        return n
+    }
+    if m <= 64u64 {
+        return levenshtein_myers_ascii64(pat, txt)
+    }
+    if m <= 256u64 {
+        return levenshtein_myers_ascii_block(pat, txt)
+    }
+    levenshtein_dp_u8(txt, pat)
+}
+
+/// Core Levenshtein on `[u32]` scalar slices.
+@overflow(wrap)
+priv fn levenshtein_u32_core(a: [u32], b: [u32]) -> u64 {
+    let (p, ae, be): (u64, u64, u64) = strip_common_u32(a, b)
+    let sa: [u32] = a[p..ae]
+    let sb: [u32] = b[p..be]
+    let alen: u64 = sa.len()
+    let blen: u64 = sb.len()
+    if alen == 0u64 { return blen }
+    if blen == 0u64 { return alen }
+    let (pat, txt): ([u32], [u32]) = if alen <= blen { (sa, sb) } else { (sb, sa) }
+    let m: u64 = pat.len()
+    let n: u64 = txt.len()
+    if m == 1u64 {
+        let needle: u32 = pat[0u64]
+        let j: u64 = 0u64
+        while j < n {
+            if txt[j] == needle {
+                return n - 1u64
+            }
+            j += 1u64
+        }
+        return n
+    }
+    if m <= 64u64 {
+        return levenshtein_myers_u32_64(pat, txt)
+    }
+    levenshtein_dp_u32(txt, pat)
+}
+
+/// Computes `(distance, char_len_a, char_len_b)` in a single pass with zero
+/// heap allocations for strings up to 128 Unicode scalars (or 256 ASCII bytes).
+@overflow(wrap)
+priv fn levenshtein_utf8_with_lens(ab: [u8], bb: [u8]) -> (u64, u64, u64) {
+    let an: u64 = ab.len()
+    let bn: u64 = bb.len()
+    if an == 0u64 {
+        let clb: u64 = utf8_char_count(bb)
+        return (clb, 0u64, clb)
+    }
+    if bn == 0u64 {
+        let cla: u64 = utf8_char_count(ab)
+        return (cla, cla, 0u64)
+    }
+    if std.bytes.is_ascii(ab) && std.bytes.is_ascii(bb) {
+        return (levenshtein_ascii(ab, bb), an, bn)
+    }
+    // Non-ASCII UTF-8: decode into stack `[u32; 128]` with zero heap allocs
+    // when both strings have <= 128 scalars.
+    let buf_a: [u32; 128] = [0u32; 128]
+    let buf_b: [u32; 128] = [0u32; 128]
+    let (la, oka): (u64, bool) = decode_utf8_into_u32(ab, mut buf_a)
+    if oka {
+        let (lb, okb): (u64, bool) = decode_utf8_into_u32(bb, mut buf_b)
+        if okb {
+            return (levenshtein_u32_core(buf_a[0u64..la], buf_b[0u64..lb]), la, lb)
+        }
+    }
+    let va: Vec<u32> = decode_utf8_vec_u32(ab)
+    let vb: Vec<u32> = decode_utf8_vec_u32(bb)
+    let la_v: u64 = va.len()
+    let lb_v: u64 = vb.len()
+    (levenshtein_u32_core(va.view_of(), vb.view_of()), la_v, lb_v)
+}
+
+// ---------------------------------------------------------------------------
+// Public String, UTF-8 Slice & Generic Slice APIs
+// ---------------------------------------------------------------------------
+
+/// Zero-copy UTF-8 byte-slice variant of [[levenshtein]].
+pub fn levenshtein_utf8(ab: [u8], bb: [u8]) -> u64 {
+    if ab.len() == 0u64 {
+        return utf8_char_count(bb)
+    }
+    if bb.len() == 0u64 {
+        return utf8_char_count(ab)
+    }
+    if std.bytes.is_ascii(ab) && std.bytes.is_ascii(bb) {
+        return levenshtein_ascii(ab, bb)
+    }
+    let (dist, _, _): (u64, u64, u64) = levenshtein_utf8_with_lens(ab, bb)
+    dist
+}
+
+/// Zero-copy UTF-8 byte-slice variant of [[normalized_levenshtein]].
+pub fn normalized_levenshtein_utf8(ab: [u8], bb: [u8]) -> f64 {
+    if ab.len() == 0u64 && bb.len() == 0u64 {
+        return 1.0
+    }
+    let (dist, la, lb): (u64, u64, u64) = levenshtein_utf8_with_lens(ab, bb)
+    let max_len: u64 = max_u64(la, lb)
+    1.0 - dist.to_f64() / max_len.to_f64()
+}
+
+/// Calculates the minimum number of insertions, deletions, and substitutions
+/// (on Unicode scalars) required to change `a` into `b`.
+@inline
+pub fn levenshtein(a: str, b: str) -> u64 {
+    levenshtein_utf8(a, b)
+}
+
+/// Calculates a normalized Levenshtein similarity score in `0.0..=1.0`,
+/// where `1.0` means identical strings (exact `strsim 0.11.1` formula).
+@inline
+pub fn normalized_levenshtein(a: str, b: str) -> f64 {
+    normalized_levenshtein_utf8(a, b)
+}
+
+/// Levenshtein distance over arbitrary `[T]` slices.
+pub fn generic_levenshtein<T: std.Eq>(a: [T], b: [T]) -> u64 {
+    let (p, ae, be): (u64, u64, u64) = strip_common_generic<T>(a, b)
+    let sa: [T] = a[p..ae]
+    let sb: [T] = b[p..be]
+    let alen: u64 = sa.len()
+    let blen: u64 = sb.len()
+    if alen == 0u64 { return blen }
+    if blen == 0u64 { return alen }
+    // Keep inner row on the shorter slice to minimize memory & cache footprint.
+    let (outer, inner): ([T], [T]) = if blen <= alen { (sa, sb) } else { (sb, sa) }
+    let olen: u64 = outer.len()
+    let ilen: u64 = inner.len()
+    if ilen <= 256u64 {
+        let row: [u64; 256] = [0u64; 256]
+        let k: u64 = 0u64
+        while k < ilen {
+            row[k] = k + 1u64
+            k += 1u64
+        }
+        let result: u64 = ilen
+        let i: u64 = 0u64
+        while i < olen {
+            result = i + 1u64
+            let prev_diag: u64 = i
+            let j: u64 = 0u64
+            while j < ilen {
+                let cost: u64 = if outer[i] == inner[j] { 0u64 } else { 1u64 }
+                let sub: u64 = prev_diag + cost
+                prev_diag = row[j]
+                result = min3_u64(result + 1u64, sub, prev_diag + 1u64)
+                row[j] = result
+                j += 1u64
+            }
+            i += 1u64
+        }
+        return result
+    }
+    let row: Vec<u64> = Vec.with_capacity(ilen)
+    let k: u64 = 0u64
+    while k < ilen {
+        row.push(k + 1u64)
+        k += 1u64
+    }
+    let result: u64 = ilen
+    let i: u64 = 0u64
+    while i < olen {
+        result = i + 1u64
+        let prev_diag: u64 = i
+        let j: u64 = 0u64
+        while j < ilen {
+            let cost: u64 = if outer[i] == inner[j] { 0u64 } else { 1u64 }
+            let sub: u64 = prev_diag + cost
+            prev_diag = row[j]
+            result = min3_u64(result + 1u64, sub, prev_diag + 1u64)
+            row[j] = result
+            j += 1u64
+        }
+        i += 1u64
+    }
+    result
+}
+
+/// Bit-parallel Levenshtein distance over arbitrary `[u8]` byte slices.
+@overflow(wrap)
+pub fn generic_levenshtein_u8(a: [u8], b: [u8]) -> u64 {
+    let (p, ae, be): (u64, u64, u64) = strip_common_u8(a, b)
+    let sa: [u8] = a[p..ae]
+    let sb: [u8] = b[p..be]
+    let alen: u64 = sa.len()
+    let blen: u64 = sb.len()
+    if alen == 0u64 { return blen }
+    if blen == 0u64 { return alen }
+    let (pat, txt): ([u8], [u8]) = if alen <= blen { (sa, sb) } else { (sb, sa) }
+    let m: u64 = pat.len()
+    if m <= 64u64 {
+        return levenshtein_myers_u8_64(pat, txt)
+    }
+    levenshtein_dp_u8(txt, pat)
+}
+
+/// Bit-parallel Levenshtein distance over `[u32]` slices.
+pub fn generic_levenshtein_u32(a: [u32], b: [u32]) -> u64 {
+    levenshtein_u32_core(a, b)
+}
+
+/// Levenshtein distance over `[u64]` slices (with 64-bit Myers for `min <= 64`).
+@overflow(wrap)
+pub fn generic_levenshtein_u64(a: [u64], b: [u64]) -> u64 {
+    let (p, ae, be): (u64, u64, u64) = strip_common_u64(a, b)
+    let sa: [u64] = a[p..ae]
+    let sb: [u64] = b[p..be]
+    let alen: u64 = sa.len()
+    let blen: u64 = sb.len()
+    if alen == 0u64 { return blen }
+    if blen == 0u64 { return alen }
+    let (pat, txt): ([u64], [u64]) = if alen <= blen { (sa, sb) } else { (sb, sa) }
+    let m: u64 = pat.len()
+    let n: u64 = txt.len()
+    if m <= 64u64 {
+        let keys: [u64; 64] = [0u64; 64]
+        let masks: [u64; 64] = [0u64; 64]
+        let klen: u64 = 0u64
+        let i: u64 = 0u64
+        while i < m {
+            let v: u64 = pat[i]
+            let bit: u64 = 1u64 << i
+            let k: u64 = 0u64
+            let found: bool = false
+            while k < klen {
+                if keys[k] == v {
+                    masks[k] = masks[k] | bit
+                    found = true
+                    break
+                }
+                k += 1u64
+            }
+            if !found {
+                keys[klen] = v
+                masks[klen] = bit
+                klen += 1u64
+            }
+            i += 1u64
+        }
+        let pv: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+        let mv: u64 = 0u64
+        let score: u64 = m
+        let high_bit: u64 = 1u64 << (m - 1u64)
+        let j: u64 = 0u64
+        while j < n {
+            let v: u64 = txt[j]
+            let eq: u64 = 0u64
+            let k: u64 = 0u64
+            while k < klen {
+                if keys[k] == v {
+                    eq = masks[k]
+                    break
+                }
+                k += 1u64
+            }
+            let xv: u64 = eq | mv
+            let xh: u64 = (((eq & pv) + pv) ^ pv) | eq
+            let ph: u64 = mv | ~(xh | pv)
+            let mh: u64 = pv & xh
+            if (ph & high_bit) != 0u64 {
+                score += 1u64
+            } else if (mh & high_bit) != 0u64 {
+                score -= 1u64
+            }
+            let ph_s: u64 = (ph << 1u64) | 1u64
+            let mh_s: u64 = mh << 1u64
+            pv = mh_s | ~(xv | ph_s)
+            mv = ph_s & xv
+            j += 1u64
+        }
+        return score
+    }
+    generic_levenshtein<u64>(txt, pat)
+}

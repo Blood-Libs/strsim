@@ -1,0 +1,409 @@
+/// Sørensen-Dice bigram similarity (`strsim 0.11.1` exact whitespace &
+/// denominator parity).
+///
+/// Optimizations:
+/// - Zero-allocation ASCII fast path (`<= 256` non-whitespace bytes) using
+///   compact 64/256/512-slot stack open-addressed `u16` bigram multiset tables.
+/// - Zero-allocation Unicode fast path (`<= 128` non-whitespace scalars) using
+///   exact 25-code-point Unicode `White_Space` stripping and compact 64/256-slot
+///   stack open-addressed packed-42-bit `u64` bigram multiset tables.
+/// - Deterministic O(N log N) sorted two-pointer multiset intersection fallback
+///   for arbitrarily long strings (zero HashDoS, pure `caps: []`).
+///
+/// Upstream `strsim 0.11.1` parity note: `strsim 0.11.1` strips all scalars
+/// where `char::is_whitespace(c)` is true, compares stripped equality (`1.0`),
+/// checks `a_utf8_bytes < 2 || b_utf8_bytes < 2` (`0.0`), intersects `(char, char)`
+/// bigram multisets, and computes `(2 * intersection) as f64 / (a_utf8_bytes + b_utf8_bytes - 2) as f64`.
+namespace strsim
+
+// ---------------------------------------------------------------------------
+// ASCII Zero-Alloc Stack Bigram Multiset Intersections
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn sd_intersect_ascii_64(short: [u8], long: [u8]) -> u64 {
+    let keys: [u16; 64] = [0u16; 64]
+    let counts: [u16; 64] = [0u16; 64]
+    let slen: u64 = short.len()
+    let i: u64 = 0u64
+    while i + 1u64 < slen {
+        let key: u16 = ((short[i].to_u16() << 8u16) | short[i + 1u64].to_u16()) + 1u16
+        let slot: u64 = ((key.to_u64() * 0x9E37u64) >> 4u64) & 63u64
+        while keys[slot] != 0u16 && keys[slot] != key {
+            slot = (slot + 1u64) & 63u64
+        }
+        keys[slot] = key
+        counts[slot] = counts[slot] + 1u16
+        i += 1u64
+    }
+    let inter: u64 = 0u64
+    let llen: u64 = long.len()
+    let j: u64 = 0u64
+    while j + 1u64 < llen {
+        let key: u16 = ((long[j].to_u16() << 8u16) | long[j + 1u64].to_u16()) + 1u16
+        let slot: u64 = ((key.to_u64() * 0x9E37u64) >> 4u64) & 63u64
+        while keys[slot] != 0u16 && keys[slot] != key {
+            slot = (slot + 1u64) & 63u64
+        }
+        if keys[slot] == key && counts[slot] > 0u16 {
+            counts[slot] = counts[slot] - 1u16
+            inter += 1u64
+        }
+        j += 1u64
+    }
+    inter
+}
+
+@overflow(wrap)
+priv fn sd_intersect_ascii_256(short: [u8], long: [u8]) -> u64 {
+    let keys: [u16; 256] = [0u16; 256]
+    let counts: [u16; 256] = [0u16; 256]
+    let slen: u64 = short.len()
+    let i: u64 = 0u64
+    while i + 1u64 < slen {
+        let key: u16 = ((short[i].to_u16() << 8u16) | short[i + 1u64].to_u16()) + 1u16
+        let slot: u64 = ((key.to_u64() * 0x9E37u64) >> 4u64) & 255u64
+        while keys[slot] != 0u16 && keys[slot] != key {
+            slot = (slot + 1u64) & 255u64
+        }
+        keys[slot] = key
+        counts[slot] = counts[slot] + 1u16
+        i += 1u64
+    }
+    let inter: u64 = 0u64
+    let llen: u64 = long.len()
+    let j: u64 = 0u64
+    while j + 1u64 < llen {
+        let key: u16 = ((long[j].to_u16() << 8u16) | long[j + 1u64].to_u16()) + 1u16
+        let slot: u64 = ((key.to_u64() * 0x9E37u64) >> 4u64) & 255u64
+        while keys[slot] != 0u16 && keys[slot] != key {
+            slot = (slot + 1u64) & 255u64
+        }
+        if keys[slot] == key && counts[slot] > 0u16 {
+            counts[slot] = counts[slot] - 1u16
+            inter += 1u64
+        }
+        j += 1u64
+    }
+    inter
+}
+
+@overflow(wrap)
+priv fn sd_intersect_ascii_512(short: [u8], long: [u8]) -> u64 {
+    let keys: [u16; 512] = [0u16; 512]
+    let counts: [u16; 512] = [0u16; 512]
+    let slen: u64 = short.len()
+    let i: u64 = 0u64
+    while i + 1u64 < slen {
+        let key: u16 = ((short[i].to_u16() << 8u16) | short[i + 1u64].to_u16()) + 1u16
+        let slot: u64 = ((key.to_u64() * 0x9E37u64) >> 4u64) & 511u64
+        while keys[slot] != 0u16 && keys[slot] != key {
+            slot = (slot + 1u64) & 511u64
+        }
+        keys[slot] = key
+        counts[slot] = counts[slot] + 1u16
+        i += 1u64
+    }
+    let inter: u64 = 0u64
+    let llen: u64 = long.len()
+    let j: u64 = 0u64
+    while j + 1u64 < llen {
+        let key: u16 = ((long[j].to_u16() << 8u16) | long[j + 1u64].to_u16()) + 1u16
+        let slot: u64 = ((key.to_u64() * 0x9E37u64) >> 4u64) & 511u64
+        while keys[slot] != 0u16 && keys[slot] != key {
+            slot = (slot + 1u64) & 511u64
+        }
+        if keys[slot] == key && counts[slot] > 0u16 {
+            counts[slot] = counts[slot] - 1u16
+            inter += 1u64
+        }
+        j += 1u64
+    }
+    inter
+}
+
+/// Strips ASCII whitespace bytes into `out`. Returns `(count, complete)`.
+@inline
+@overflow(wrap)
+priv fn strip_ws_ascii_into(src: [u8], mut out: [u8]) -> (u64, bool) {
+    let n: u64 = src.len()
+    let cap: u64 = out.len()
+    let i: u64 = 0u64
+    let k: u64 = 0u64
+    while i < n {
+        let b: u8 = src[i]
+        if !is_ascii_whitespace(b) {
+            if k >= cap {
+                return (k, false)
+            }
+            out[k] = b
+            k += 1u64
+        }
+        i += 1u64
+    }
+    (k, true)
+}
+
+// ---------------------------------------------------------------------------
+// Unicode Zero-Alloc Stack Bigram Multiset Intersections
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn sd_intersect_u32_64(short: [u32], long: [u32]) -> u64 {
+    let keys: [u64; 64] = [0u64; 64]
+    let counts: [u32; 64] = [0u32; 64]
+    let slen: u64 = short.len()
+    let i: u64 = 0u64
+    while i + 1u64 < slen {
+        let key: u64 = ((short[i].to_u64() << 21u64) | short[i + 1u64].to_u64()) + 1u64
+        let slot: u64 = ((key * 0x9E37_79B9_7F4A_7C15u64) >> 58u64) & 63u64
+        while keys[slot] != 0u64 && keys[slot] != key {
+            slot = (slot + 1u64) & 63u64
+        }
+        keys[slot] = key
+        counts[slot] = counts[slot] + 1u32
+        i += 1u64
+    }
+    let inter: u64 = 0u64
+    let llen: u64 = long.len()
+    let j: u64 = 0u64
+    while j + 1u64 < llen {
+        let key: u64 = ((long[j].to_u64() << 21u64) | long[j + 1u64].to_u64()) + 1u64
+        let slot: u64 = ((key * 0x9E37_79B9_7F4A_7C15u64) >> 58u64) & 63u64
+        while keys[slot] != 0u64 && keys[slot] != key {
+            slot = (slot + 1u64) & 63u64
+        }
+        if keys[slot] == key && counts[slot] > 0u32 {
+            counts[slot] = counts[slot] - 1u32
+            inter += 1u64
+        }
+        j += 1u64
+    }
+    inter
+}
+
+@overflow(wrap)
+priv fn sd_intersect_u32_256(short: [u32], long: [u32]) -> u64 {
+    let keys: [u64; 256] = [0u64; 256]
+    let counts: [u32; 256] = [0u32; 256]
+    let slen: u64 = short.len()
+    let i: u64 = 0u64
+    while i + 1u64 < slen {
+        let key: u64 = ((short[i].to_u64() << 21u64) | short[i + 1u64].to_u64()) + 1u64
+        let slot: u64 = ((key * 0x9E37_79B9_7F4A_7C15u64) >> 56u64) & 255u64
+        while keys[slot] != 0u64 && keys[slot] != key {
+            slot = (slot + 1u64) & 255u64
+        }
+        keys[slot] = key
+        counts[slot] = counts[slot] + 1u32
+        i += 1u64
+    }
+    let inter: u64 = 0u64
+    let llen: u64 = long.len()
+    let j: u64 = 0u64
+    while j + 1u64 < llen {
+        let key: u64 = ((long[j].to_u64() << 21u64) | long[j + 1u64].to_u64()) + 1u64
+        let slot: u64 = ((key * 0x9E37_79B9_7F4A_7C15u64) >> 56u64) & 255u64
+        while keys[slot] != 0u64 && keys[slot] != key {
+            slot = (slot + 1u64) & 255u64
+        }
+        if keys[slot] == key && counts[slot] > 0u32 {
+            counts[slot] = counts[slot] - 1u32
+            inter += 1u64
+        }
+        j += 1u64
+    }
+    inter
+}
+
+/// Decodes non-whitespace UTF-8 scalars into `out`, tracking exact stripped
+/// UTF-8 byte length. Returns `(scalar_count, stripped_byte_len, complete)`.
+@inline
+@overflow(wrap)
+priv fn strip_ws_utf8_into(src: [u8], mut out: [u32]) -> (u64, u64, bool) {
+    let n: u64 = src.len()
+    let cap: u64 = out.len()
+    let pos: u64 = 0u64
+    let k: u64 = 0u64
+    let byte_len: u64 = 0u64
+    while pos < n {
+        let (cp, step): (u32, u64) = decode_utf8_at(src, pos)
+        if !is_unicode_whitespace(cp) {
+            if k >= cap {
+                return (k, byte_len, false)
+            }
+            out[k] = cp
+            k += 1u64
+            byte_len += step
+        }
+        pos += step
+    }
+    (k, byte_len, true)
+}
+
+@inline
+priv fn slice_u32_eq(a: [u32], b: [u32]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() { return false }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Arbitrary-Length Sorted Two-Pointer Fallback (Zero HashDoS, Also Test Oracle)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn sorensen_dice_sorted_fallback(ab: [u8], bb: [u8]) -> f64 {
+    let sa: Vec<u32> = Vec.with_capacity(ab.len())
+    let sb: Vec<u32> = Vec.with_capacity(bb.len())
+    let a_bytes: u64 = 0u64
+    let b_bytes: u64 = 0u64
+
+    let pa: u64 = 0u64
+    while pa < ab.len() {
+        let (cp, step): (u32, u64) = decode_utf8_at(ab, pa)
+        if !is_unicode_whitespace(cp) {
+            sa.push(cp)
+            a_bytes += step
+        }
+        pa += step
+    }
+    let pb: u64 = 0u64
+    while pb < bb.len() {
+        let (cp, step): (u32, u64) = decode_utf8_at(bb, pb)
+        if !is_unicode_whitespace(cp) {
+            sb.push(cp)
+            b_bytes += step
+        }
+        pb += step
+    }
+
+    let na: u64 = sa.len()
+    let nb: u64 = sb.len()
+    if na == nb && slice_u32_eq(sa.view_of(), sb.view_of()) {
+        return 1.0
+    }
+    if a_bytes < 2u64 || b_bytes < 2u64 {
+        return 0.0
+    }
+    if na < 2u64 || nb < 2u64 {
+        return 0.0
+    }
+
+    let ba: Vec<u64> = Vec.with_capacity(na - 1u64)
+    let i: u64 = 0u64
+    while i + 1u64 < na {
+        ba.push((sa[i].to_u64() << 21u64) | sa[i + 1u64].to_u64())
+        i += 1u64
+    }
+    let bv: Vec<u64> = Vec.with_capacity(nb - 1u64)
+    let j: u64 = 0u64
+    while j + 1u64 < nb {
+        bv.push((sb[j].to_u64() << 21u64) | sb[j + 1u64].to_u64())
+        j += 1u64
+    }
+    ba.sort()
+    bv.sort()
+
+    let inter: u64 = 0u64
+    let ia: u64 = 0u64
+    let ib: u64 = 0u64
+    let ban: u64 = ba.len()
+    let bbn: u64 = bv.len()
+    while ia < ban && ib < bbn {
+        let va: u64 = ba[ia]
+        let vb: u64 = bv[ib]
+        if va == vb {
+            inter += 1u64
+            ia += 1u64
+            ib += 1u64
+        } else if va < vb {
+            ia += 1u64
+        } else {
+            ib += 1u64
+        }
+    }
+    (2u64 * inter).to_f64() / (a_bytes + b_bytes - 2u64).to_f64()
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+/// Zero-copy UTF-8 byte-slice variant of [[sorensen_dice]].
+@overflow(wrap)
+pub fn sorensen_dice_utf8(ab: [u8], bb: [u8]) -> f64 {
+    if ab.len() == bb.len() && std.bytes.eq(ab, bb) {
+        return 1.0
+    }
+    if std.bytes.is_ascii(ab) && std.bytes.is_ascii(bb) {
+        let sa: [u8; 256] = [0u8; 256]
+        let sb: [u8; 256] = [0u8; 256]
+        let (na, oka): (u64, bool) = strip_ws_ascii_into(ab, mut sa)
+        if oka {
+            let (nb, okb): (u64, bool) = strip_ws_ascii_into(bb, mut sb)
+            if okb {
+                let va: [u8] = sa[0u64..na]
+                let vb: [u8] = sb[0u64..nb]
+                if na == nb && std.bytes.eq(va, vb) {
+                    return 1.0
+                }
+                if na < 2u64 || nb < 2u64 {
+                    return 0.0
+                }
+                let (short, long): ([u8], [u8]) = if na <= nb { (va, vb) } else { (vb, va) }
+                let m: u64 = short.len() - 1u64
+                let inter: u64 = if m <= 32u64 {
+                    sd_intersect_ascii_64(short, long)
+                } else if m <= 128u64 {
+                    sd_intersect_ascii_256(short, long)
+                } else {
+                    sd_intersect_ascii_512(short, long)
+                }
+                return (2u64 * inter).to_f64() / (na + nb - 2u64).to_f64()
+            }
+        }
+        return sorensen_dice_sorted_fallback(ab, bb)
+    }
+
+    let sa: [u32; 128] = [0u32; 128]
+    let sb: [u32; 128] = [0u32; 128]
+    let (na, a_bytes, oka): (u64, u64, bool) = strip_ws_utf8_into(ab, mut sa)
+    if oka {
+        let (nb, b_bytes, okb): (u64, u64, bool) = strip_ws_utf8_into(bb, mut sb)
+        if okb {
+            let va: [u32] = sa[0u64..na]
+            let vb: [u32] = sb[0u64..nb]
+            if na == nb && slice_u32_eq(va, vb) {
+                return 1.0
+            }
+            if a_bytes < 2u64 || b_bytes < 2u64 {
+                return 0.0
+            }
+            if na < 2u64 || nb < 2u64 {
+                return 0.0
+            }
+            let (short, long): ([u32], [u32]) = if na <= nb { (va, vb) } else { (vb, va) }
+            let m: u64 = short.len() - 1u64
+            let inter: u64 = if m <= 32u64 {
+                sd_intersect_u32_64(short, long)
+            } else {
+                sd_intersect_u32_256(short, long)
+            }
+            return (2u64 * inter).to_f64() / (a_bytes + b_bytes - 2u64).to_f64()
+        }
+    }
+    sorensen_dice_sorted_fallback(ab, bb)
+}
+
+/// Calculates the Sørensen-Dice bigram similarity in `0.0..=1.0`, ignoring all
+/// Unicode `White_Space` characters (100% parity with `strsim 0.11.1`).
+@inline
+pub fn sorensen_dice(a: str, b: str) -> f64 {
+    sorensen_dice_utf8(a, b)
+}

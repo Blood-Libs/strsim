@@ -1,0 +1,76 @@
+/// High-level candidate ranking helpers (`best_match_index`, `best_match`,
+/// `top_k`) built on top of `strsim`'s normalized similarity metrics.
+namespace strsim
+
+/// Finds the highest-scoring candidate in `candidates` for `query` under
+/// `metric`, breaking ties deterministically in favor of the earlier index.
+/// Returns `.None` if `candidates` is empty.
+///
+/// Performs **zero heap allocations** whenever `query` and all candidates fit
+/// in the underlying metric's stack hot path.
+pub fn best_match_index(query: str, candidates: [str], metric: Metric) -> Option<RankedMatch> {
+    let n: u64 = candidates.len()
+    if n == 0u64 {
+        return .None
+    }
+    let best_idx: u64 = 0u64
+    let best_score: f64 = metric.score(query, candidates[0u64])
+    let i: u64 = 1u64
+    while i < n {
+        let sc: f64 = metric.score(query, candidates[i])
+        if sc > best_score {
+            best_score = sc
+            best_idx = i
+        }
+        i += 1u64
+    }
+    .Some(RankedMatch { index: best_idx, score: best_score })
+}
+
+/// Returns an owned copy of the highest-scoring candidate string for `query`
+/// under `metric`, or `.None` if `candidates` is empty.
+pub fn best_match(query: str, candidates: [str], metric: Metric) -> Option<str> {
+    match best_match_index(query, candidates, metric) {
+        .Some(rm) => .Some(candidates[rm.index].clone()),
+        .None => .None,
+    }
+}
+
+/// Returns up to `k` highest-scoring candidates in descending score order
+/// (breaking ties deterministically by lower candidate index).
+pub fn top_k(query: str, candidates: [str], k: u64, metric: Metric) -> Vec<RankedMatch> {
+    let n: u64 = candidates.len()
+    if k == 0u64 || n == 0u64 {
+        return []
+    }
+    let limit: u64 = min_u64(k, n)
+    let out: Vec<RankedMatch> = Vec.with_capacity(limit)
+    let i: u64 = 0u64
+    while i < n {
+        let sc: f64 = metric.score(query, candidates[i])
+        let len: u64 = out.len()
+        if len < limit || sc > out[len - 1u64].score {
+            let entry: RankedMatch = RankedMatch { index: i, score: sc }
+            if len < limit {
+                out.push(entry)
+            } else {
+                out[len - 1u64] = entry
+            }
+            // Insertion-bubble upward into sorted descending position.
+            let pos: u64 = out.len() - 1u64
+            while pos > 0u64 {
+                let prev: RankedMatch = out[pos - 1u64]
+                let curr: RankedMatch = out[pos]
+                if curr.score > prev.score || (curr.score == prev.score && curr.index < prev.index) {
+                    out[pos - 1u64] = curr
+                    out[pos] = prev
+                    pos -= 1u64
+                } else {
+                    break
+                }
+            }
+        }
+        i += 1u64
+    }
+    out
+}

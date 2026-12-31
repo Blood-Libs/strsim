@@ -1,0 +1,334 @@
+/// Core types, errors, ranking descriptors, and zero-allocation UTF-8/ASCII
+/// primitives shared across all `strsim` metrics.
+namespace strsim
+
+// ---------------------------------------------------------------------------
+// Error Type
+// ---------------------------------------------------------------------------
+
+/// Error returned by [[hamming]] and `generic_hamming*` when inputs have
+/// differing lengths.
+@derive(Copy, Eq, Show)
+pub enum StrSimError {
+    /// The two sequences have different lengths.
+    DifferentLengthArgs
+}
+
+/// Human-readable error message matching upstream `strsim 0.11.1`.
+pub fn StrSimError.message(e: StrSimError) -> str {
+    match e {
+        .DifferentLengthArgs => "Differing length arguments provided",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ranking & Metric Selection Types
+// ---------------------------------------------------------------------------
+
+/// Normalized similarity metric (`0.0..=1.0`, higher means more similar) used
+/// by [[best_match]], [[best_match_index]], and [[top_k]].
+@derive(Copy, Eq, Show)
+pub enum Metric {
+    /// Jaro similarity ([[jaro]]).
+    Jaro
+    /// Jaro-Winkler similarity with common-prefix boost ([[jaro_winkler]]).
+    JaroWinkler
+    /// Normalized Levenshtein similarity ([[normalized_levenshtein]]).
+    NormalizedLevenshtein
+    /// Normalized unrestricted Damerau-Levenshtein similarity
+    /// ([[normalized_damerau_levenshtein]]).
+    NormalizedDamerauLevenshtein
+    /// Sørensen-Dice bigram similarity ignoring whitespace ([[sorensen_dice]]).
+    SorensenDice
+}
+
+/// Compute the similarity score (`0.0..=1.0`) between `a` and `b` under `m`.
+@inline
+pub fn Metric.score(m: Metric, a: str, b: str) -> f64 {
+    match m {
+        .Jaro => jaro(a, b),
+        .JaroWinkler => jaro_winkler(a, b),
+        .NormalizedLevenshtein => normalized_levenshtein(a, b),
+        .NormalizedDamerauLevenshtein => normalized_damerau_levenshtein(a, b),
+        .SorensenDice => sorensen_dice(a, b),
+    }
+}
+
+/// A candidate index paired with its similarity score (`0.0..=1.0`).
+@derive(Copy, Show)
+pub struct RankedMatch {
+    /// Zero-based index of the candidate in the input slice.
+    pub index: u64
+    /// Similarity score in `0.0..=1.0`.
+    pub score: f64
+}
+
+// ---------------------------------------------------------------------------
+// Shared Low-Level Helpers (0 Heap Allocations)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+@inline(always)
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+@inline(always)
+priv fn min3_u64(a: u64, b: u64, c: u64) -> u64 {
+    let ab: u64 = if a < b { a } else { b }
+    if ab < c { ab } else { c }
+}
+
+@inline(always)
+priv fn min_i64(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+@inline(always)
+priv fn min3_i64(a: i64, b: i64, c: i64) -> i64 {
+    let ab: i64 = if a < b { a } else { b }
+    if ab < c { ab } else { c }
+}
+
+@inline(always)
+priv fn min_i32(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+@inline(always)
+priv fn min3_i32(a: i32, b: i32, c: i32) -> i32 {
+    let ab: i32 = if a < b { a } else { b }
+    if ab < c { ab } else { c }
+}
+
+/// Counts UTF-8 Unicode scalars in a valid UTF-8 byte slice with SIMD ASCII
+/// shortcut and zero heap allocations.
+@inline
+@overflow(wrap)
+priv fn utf8_char_count(b: [u8]) -> u64 {
+    let n: u64 = b.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    if std.bytes.is_ascii(b) {
+        return n
+    }
+    let cont: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if (b[i] & 0xC0u8) == 0x80u8 {
+            cont += 1u64
+        }
+        i += 1u64
+    }
+    n - cont
+}
+
+/// Fast UTF-8 scalar decode from a valid UTF-8 byte slice starting at `pos`
+/// (`pos < b.len()`). Returns `(scalar, byte_len)` with zero heap allocations.
+@inline(always)
+@overflow(wrap)
+priv fn decode_utf8_at(b: [u8], pos: u64) -> (u32, u64) {
+    let b0: u8 = b[pos]
+    if b0 < 0x80u8 {
+        return (b0.to_u32(), 1u64)
+    }
+    let n: u64 = b.len()
+    if b0 < 0xE0u8 {
+        if pos + 1u64 < n {
+            let b1: u8 = b[pos + 1u64]
+            let cp: u32 = ((b0.to_u32() & 0x1Fu32) << 6u32) | (b1.to_u32() & 0x3Fu32)
+            return (cp, 2u64)
+        }
+        return (0xFFFDu32, 1u64)
+    }
+    if b0 < 0xF0u8 {
+        if pos + 2u64 < n {
+            let b1: u8 = b[pos + 1u64]
+            let b2: u8 = b[pos + 2u64]
+            let cp: u32 = ((b0.to_u32() & 0x0Fu32) << 12u32)
+                | ((b1.to_u32() & 0x3Fu32) << 6u32)
+                | (b2.to_u32() & 0x3Fu32)
+            return (cp, 3u64)
+        }
+        return (0xFFFDu32, n - pos)
+    }
+    if pos + 3u64 < n {
+        let b1: u8 = b[pos + 1u64]
+        let b2: u8 = b[pos + 2u64]
+        let b3: u8 = b[pos + 3u64]
+        let cp: u32 = ((b0.to_u32() & 0x07u32) << 18u32)
+            | ((b1.to_u32() & 0x3Fu32) << 12u32)
+            | ((b2.to_u32() & 0x3Fu32) << 6u32)
+            | (b3.to_u32() & 0x3Fu32)
+        return (cp, 4u64)
+    }
+    (0xFFFDu32, n - pos)
+}
+
+/// Decodes all UTF-8 scalars of `b` into `out` up to `out.len()`.
+/// Returns `(count, complete)` where `complete` is `true` iff every scalar fit.
+@inline
+@overflow(wrap)
+priv fn decode_utf8_into_u32(b: [u8], mut out: [u32]) -> (u64, bool) {
+    let n: u64 = b.len()
+    let cap: u64 = out.len()
+    let pos: u64 = 0u64
+    let k: u64 = 0u64
+    while pos < n {
+        if k >= cap {
+            return (k, false)
+        }
+        let (cp, step): (u32, u64) = decode_utf8_at(b, pos)
+        out[k] = cp
+        k += 1u64
+        pos += step
+    }
+    (k, true)
+}
+
+/// Decodes all UTF-8 scalars of `b` into a newly allocated `Vec<u32>`.
+@cold
+@overflow(wrap)
+priv fn decode_utf8_vec_u32(b: [u8]) -> Vec<u32> {
+    let n: u64 = b.len()
+    let out: Vec<u32> = Vec.with_capacity(n)
+    let pos: u64 = 0u64
+    while pos < n {
+        let (cp, step): (u32, u64) = decode_utf8_at(b, pos)
+        out.push(cp)
+        pos += step
+    }
+    out
+}
+
+/// Exact ASCII whitespace check matching Rust `char::is_whitespace` on ASCII
+/// (`'\t'`, `'\n'`, `'\x0B'`, `'\x0C'`, `'\r'`, `' '`).
+@inline(always)
+priv fn is_ascii_whitespace(b: u8) -> bool {
+    b == 0x20u8 || (b >= 0x09u8 && b <= 0x0Du8)
+}
+
+/// Exact Unicode `White_Space` property matching Rust `char::is_whitespace`
+/// (all 25 Unicode `White_Space` scalars).
+@inline(always)
+priv fn is_unicode_whitespace(c: u32) -> bool {
+    if c <= 0x20u32 {
+        return c == 0x20u32 || (c >= 0x09u32 && c <= 0x0Du32)
+    }
+    if c < 0x85u32 {
+        return false
+    }
+    if c == 0x85u32 || c == 0xA0u32 {
+        return true
+    }
+    if c < 0x1680u32 {
+        return false
+    }
+    c == 0x1680u32
+        || (c >= 0x2000u32 && c <= 0x200Au32)
+        || c == 0x2028u32
+        || c == 0x2029u32
+        || c == 0x202Fu32
+        || c == 0x205Fu32
+        || c == 0x3000u32
+}
+
+/// Strips common prefix and common suffix of `[u8]` slices `a` and `b`.
+/// Returns `(prefix_len, a_end, b_end)` such that `a[prefix_len..a_end]` and
+/// `b[prefix_len..b_end]` are the differing cores.
+@inline
+@overflow(wrap)
+priv fn strip_common_u8(a: [u8], b: [u8]) -> (u64, u64, u64) {
+    let alen: u64 = a.len()
+    let blen: u64 = b.len()
+    let lim: u64 = min_u64(alen, blen)
+    let p: u64 = 0u64
+    while p + 8u64 <= lim {
+        if std.bytes.load_u64_le(a, p) != std.bytes.load_u64_le(b, p) {
+            break
+        }
+        p += 8u64
+    }
+    while p < lim && a[p] == b[p] {
+        p += 1u64
+    }
+    let ae: u64 = alen
+    let be: u64 = blen
+    while ae > p + 8u64 && be > p + 8u64 {
+        if std.bytes.load_u64_le(a, ae - 8u64) != std.bytes.load_u64_le(b, be - 8u64) {
+            break
+        }
+        ae -= 8u64
+        be -= 8u64
+    }
+    while ae > p && be > p && a[ae - 1u64] == b[be - 1u64] {
+        ae -= 1u64
+        be -= 1u64
+    }
+    (p, ae, be)
+}
+
+/// Strips common prefix and common suffix of `[u32]` slices `a` and `b`.
+@inline
+@overflow(wrap)
+priv fn strip_common_u32(a: [u32], b: [u32]) -> (u64, u64, u64) {
+    let alen: u64 = a.len()
+    let blen: u64 = b.len()
+    let lim: u64 = min_u64(alen, blen)
+    let p: u64 = 0u64
+    while p < lim && a[p] == b[p] {
+        p += 1u64
+    }
+    let ae: u64 = alen
+    let be: u64 = blen
+    while ae > p && be > p && a[ae - 1u64] == b[be - 1u64] {
+        ae -= 1u64
+        be -= 1u64
+    }
+    (p, ae, be)
+}
+
+/// Strips common prefix and common suffix of `[u64]` slices `a` and `b`.
+@inline
+@overflow(wrap)
+priv fn strip_common_u64(a: [u64], b: [u64]) -> (u64, u64, u64) {
+    let alen: u64 = a.len()
+    let blen: u64 = b.len()
+    let lim: u64 = min_u64(alen, blen)
+    let p: u64 = 0u64
+    while p < lim && a[p] == b[p] {
+        p += 1u64
+    }
+    let ae: u64 = alen
+    let be: u64 = blen
+    while ae > p && be > p && a[ae - 1u64] == b[be - 1u64] {
+        ae -= 1u64
+        be -= 1u64
+    }
+    (p, ae, be)
+}
+
+/// Strips common prefix and common suffix of generic `[T]` slices `a` and `b`.
+@inline
+@overflow(wrap)
+priv fn strip_common_generic<T: std.Eq>(a: [T], b: [T]) -> (u64, u64, u64) {
+    let alen: u64 = a.len()
+    let blen: u64 = b.len()
+    let lim: u64 = min_u64(alen, blen)
+    let p: u64 = 0u64
+    while p < lim && a[p] == b[p] {
+        p += 1u64
+    }
+    let ae: u64 = alen
+    let be: u64 = blen
+    while ae > p && be > p && a[ae - 1u64] == b[be - 1u64] {
+        ae -= 1u64
+        be -= 1u64
+    }
+    (p, ae, be)
+}

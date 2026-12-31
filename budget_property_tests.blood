@@ -1,0 +1,352 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs across ALL 9 core
+/// `strsim` metrics (ASCII + Unicode + generic slices + `best_match_index`),
+/// `std.Tape` property tests (metric axioms + bit-parallel/optimized vs
+/// reference oracle parity), and zero-trap fuzz suites.
+namespace strsim
+
+// ===========================================================================
+// 1. `@budget(max_heap_allocs: 0)` Zero-Allocation Proofs
+// ===========================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_hamming() -> u64 fails { StrSimError } {
+    let d1: u64 = hamming("hamming", "hammers")?
+    let d2: u64 = hamming("ACAAGATGCCATTGTCCCCCGGCCTCCTGCTGCTGCTGCTCTCCGGGG", "CCTGGAGGGTGGCCCCACCGGCCGAGACAGCGAGCATATGCAGGAAGC")?
+    let d3: u64 = hamming("hamming", "h香mmüng")?
+    let d4: u64 = hamming("🚀🔥✨🌍", "🚀🎉✨🌎")?
+    let err: Result<u64, StrSimError> = try hamming("short", "much_longer_ascii")
+    assert err == .Err(.DifferentLengthArgs)
+    let u1: [u32; 4] = [1u32, 2u32, 3u32, 4u32]
+    let u2: [u32; 4] = [1u32, 9u32, 3u32, 8u32]
+    let d5: u64 = generic_hamming_u32(u1, u2)?
+    d1 + d2 + d3 + d4 + d5
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_levenshtein() -> u64 {
+    let d1: u64 = levenshtein("kitten", "sitting")
+    let d2: u64 = levenshtein("The quick brown fox jumped over the angry dog.", "Lorem ipsum dolor sit amet, dicta latine an eam.")
+    // >64 ASCII chars exercises 2-word block Myers with zero heap allocations!
+    let d3: u64 = levenshtein(
+        "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdef",
+        "abcdeXghijklmnopqrstuvwxyz0123456789ABCDEFGHJIJKLMNOPQRSTUVWXYZ0123456789abcde",
+    )
+    let d4: u64 = levenshtein("testabctest", "testöঙ香test")
+    let d5: u64 = levenshtein("café_résumé_東京_🚀", "cafe_resumé_京東_🎉")
+    let n1: f64 = normalized_levenshtein("kitten", "sitting")
+    let n2: f64 = normalized_levenshtein("levenshtein", "löwenbräu")
+    assert n1 > 0.5 && n2 > 0.0
+    let w1: [u64; 5] = [1u64, 2u64, 3u64, 4u64, 5u64]
+    let w2: [u64; 5] = [1u64, 9u64, 3u64, 4u64, 7u64]
+    d1 + d2 + d3 + d4 + d5 + generic_levenshtein_u64(w1, w2)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_osa_and_damerau() -> u64 {
+    let o1: u64 = osa_distance("ca", "abc")
+    let o2: u64 = osa_distance("The quick brown fox jumped over the angry dog.", "Lehem ipsum dolor sit amet, dicta latine an eam.")
+    let o3: u64 = osa_distance("café_résumé_東京_🚀", "cafe_resumé_京東_🎉")
+    // >64 ASCII chars exercises zero-copy rotating 3-row stack DP!
+    let o4: u64 = osa_distance(
+        "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdef",
+        "bacdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdfe",
+    )
+    let dl1: u64 = damerau_levenshtein("ca", "abc")
+    let dl2: u64 = damerau_levenshtein("a cat", "an abct")
+    let dl3: u64 = damerau_levenshtein("The quick brown fox jumped over the angry dog.", "Lehem ipsum dolor sit amet, dicta latine an eam.")
+    let dl4: u64 = damerau_levenshtein("café_résumé_東京_🚀", "cafe_resumé_京東_🎉")
+    let nd1: f64 = normalized_damerau_levenshtein("levenshtein", "löwenbräu")
+    let nd2: f64 = normalized_damerau_levenshtein("sunglasses", "sunglasses")
+    assert o1 == 3u64 && dl1 == 2u64 && dl2 == 3u64 && nd1 > 0.2 && nd2 == 1.0
+    o1 + o2 + o3 + o4 + dl1 + dl2 + dl3 + dl4
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_jaro_and_winkler() -> f64 {
+    let s1: f64 = jaro("dixon", "dicksonx")
+    let s2: f64 = jaro("Friedrich Nietzsche", "Jean-Paul Sartre")
+    let s3: f64 = jaro("testabctest", "testöঙ香test")
+    let s4: f64 = jaro(
+        "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdef",
+        "abcdeXghijklmnopqrstuvwxyz0123456789ABCDEFGHJIJKLMNOPQRSTUVWXYZ0123456789abcde",
+    )
+    let w1: f64 = jaro_winkler("cheeseburger", "cheese fries")
+    let w2: f64 = jaro_winkler("testabctest", "testöঙ香test")
+    let w3: f64 = jaro_winkler("thequickbrownfoxjumpedoverx", "thequickbrownfoxjumpedovery")
+    s1 + s2 + s3 + s4 + w1 + w2 + w3
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_sorensen_dice() -> f64 {
+    let s1: f64 = sorensen_dice("healed", "sealed")
+    let s2: f64 = sorensen_dice("web applications", "applications of the web")
+    let s3: f64 = sorensen_dice(
+        "Olive-green table for sale, in extremely good condition.",
+        "For sale: table in very good  condition, olive green in colour.",
+    )
+    let s4: f64 = sorensen_dice("café\u{00A0}résumé 東京", "café résumé\u{3000}東京!")
+    let s5: f64 = sorensen_dice("🚀🔥✨", "🚀🔥🎉")
+    s1 + s2 + s3 + s4 + s5
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_best_match_index() -> u64 {
+    let candidates: [str; 5] = ["banana", "sitting", "kittens", "mitten", "coffee"]
+    let m1: Option<RankedMatch> = best_match_index("kitten", candidates, .JaroWinkler)
+    let m2: Option<RankedMatch> = best_match_index("kitten", candidates, .NormalizedLevenshtein)
+    let m3: Option<RankedMatch> = best_match_index("kitten", candidates, .NormalizedDamerauLevenshtein)
+    let m4: Option<RankedMatch> = best_match_index("kitten", candidates, .SorensenDice)
+    let sum: u64 = 0u64
+    if m1 is .Some(r) { sum += r.index }
+    if m2 is .Some(r) { sum += r.index }
+    if m3 is .Some(r) { sum += r.index }
+    if m4 is .Some(r) { sum += r.index }
+    sum
+}
+
+test "budget_zero_alloc_hamming" {
+    assert proof_zero_alloc_hamming()? > 0u64
+}
+
+test "budget_zero_alloc_levenshtein" {
+    assert proof_zero_alloc_levenshtein() > 0u64
+}
+
+test "budget_zero_alloc_osa_and_damerau" {
+    assert proof_zero_alloc_osa_and_damerau() > 0u64
+}
+
+test "budget_zero_alloc_jaro_and_winkler" {
+    assert proof_zero_alloc_jaro_and_winkler() > 4.0
+}
+
+test "budget_zero_alloc_sorensen_dice" {
+    assert proof_zero_alloc_sorensen_dice() > 2.0
+}
+
+test "budget_zero_alloc_best_match_index" {
+    assert proof_zero_alloc_best_match_index() == 8u64
+}
+
+// ===========================================================================
+// 2. Tape Helpers for Random ASCII & Unicode Strings
+// ===========================================================================
+
+priv fn draw_ascii_str(mut t: std.Tape, max_len: u64, alphabet_size: u64) -> str {
+    let n: u64 = t.pick(max_len + 1u64)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let pick: u64 = t.pick(alphabet_size)
+        let ch: u8 = if pick == 0u64 && alphabet_size >= 6u64 {
+            0x20u8 // space to exercise sorensen_dice whitespace stripping
+        } else {
+            (0x61u64 + (pick % 26u64)).to_u8()
+        }
+        b.push_byte(ch)
+        i += 1u64
+    }
+    b.into_str_lossy()
+}
+
+priv fn draw_unicode_str(mut t: std.Tape, max_len: u64) -> str {
+    let palette: [u32; 16] = [
+        0x61u32,    // 'a'
+        0x62u32,    // 'b'
+        0x63u32,    // 'c'
+        0x20u32,    // ASCII space
+        0x09u32,    // ASCII tab
+        0x00A0u32,  // NBSP (Unicode White_Space)
+        0x3000u32,  // Ideographic space (Unicode White_Space)
+        0x200Bu32,  // ZWSP (NOT White_Space!)
+        0x00E9u32,  // 'é' (2-byte UTF-8)
+        0x00F6u32,  // 'ö' (2-byte UTF-8)
+        0x0414u32,  // 'Д' (2-byte Cyrillic)
+        0x0999u32,  // 'ঙ' (3-byte Bengali)
+        0x9999u32,  // '香' (3-byte CJK)
+        0x6771u32,  // '東' (3-byte CJK)
+        0x1F680u32, // '🚀' (4-byte Emoji)
+        0x1F525u32, // '🔥' (4-byte Emoji)
+    ]
+    let n: u64 = t.pick(max_len + 1u64)
+    let s: str = ""
+    let i: u64 = 0u64
+    while i < n {
+        s.push_scalar(palette[t.pick(16u64)])
+        i += 1u64
+    }
+    s
+}
+
+// ===========================================================================
+// 3. Oracle Equivalence Property Tests (Bit-Parallel / Fast vs Classic DP)
+// ===========================================================================
+
+test "prop_myers_levenshtein_equals_dp_ascii" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // Covers 0..=90 chars: tests empty, len=1, Myers-64, and 2-word block Myers (>64)!
+    let a: str = draw_ascii_str(mut t, 90u64, 5u64)
+    let b: str = draw_ascii_str(mut t, 90u64, 5u64)
+    let fast: u64 = levenshtein(a, b)
+    let ref_dp: u64 = levenshtein_dp_u8(a, b)
+    assert fast == ref_dp
+    assert levenshtein(b, a) == fast
+}
+
+test "prop_myers_levenshtein_equals_dp_unicode" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let a: str = draw_unicode_str(mut t, 70u64)
+    let b: str = draw_unicode_str(mut t, 70u64)
+    let va: Vec<u32> = decode_utf8_vec_u32(a)
+    let vb: Vec<u32> = decode_utf8_vec_u32(b)
+    let fast: u64 = levenshtein(a, b)
+    let ref_dp: u64 = levenshtein_dp_u32(va.view_of(), vb.view_of())
+    assert fast == ref_dp
+    assert levenshtein(b, a) == fast
+}
+
+test "prop_hyyro_osa_equals_dp_ascii_and_unicode" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // Small alphabet maximizes adjacent transpositions!
+    let a: str = draw_ascii_str(mut t, 75u64, 4u64)
+    let b: str = draw_ascii_str(mut t, 75u64, 4u64)
+    assert osa_distance(a, b) == osa_dp_u8(a, b)
+    assert osa_distance(b, a) == osa_distance(a, b)
+
+    let ua: str = draw_unicode_str(mut t, 48u64)
+    let ub: str = draw_unicode_str(mut t, 48u64)
+    let va: Vec<u32> = decode_utf8_vec_u32(ua)
+    let vb: Vec<u32> = decode_utf8_vec_u32(ub)
+    assert osa_distance(ua, ub) == osa_dp_u32(va.view_of(), vb.view_of())
+    assert osa_distance(ub, ua) == osa_distance(ua, ub)
+}
+
+test "prop_zhao_sahni_dl_equals_lowrance_wagner_2d" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // Compare stripped Zhao-Sahni against unstripped classic 2D Lowrance-Wagner!
+    let a: str = draw_ascii_str(mut t, 40u64, 4u64)
+    let b: str = draw_ascii_str(mut t, 40u64, 4u64)
+    let ab: [u8] = a
+    let bb: [u8] = b
+    assert damerau_levenshtein(a, b) == generic_damerau_levenshtein<u8>(ab, bb)
+    assert damerau_levenshtein(b, a) == damerau_levenshtein(a, b)
+
+    let ua: str = draw_unicode_str(mut t, 36u64)
+    let ub: str = draw_unicode_str(mut t, 36u64)
+    let va: Vec<u32> = decode_utf8_vec_u32(ua)
+    let vb: Vec<u32> = decode_utf8_vec_u32(ub)
+    assert damerau_levenshtein(ua, ub) == generic_damerau_levenshtein<u32>(va.view_of(), vb.view_of())
+    assert damerau_levenshtein(ub, ua) == damerau_levenshtein(ua, ub)
+}
+
+test "prop_bit_parallel_jaro_equals_reference_exact_bits" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let a: str = draw_ascii_str(mut t, 80u64, 6u64)
+    let b: str = draw_ascii_str(mut t, 80u64, 6u64)
+    assert jaro(a, b).to_bits() == jaro_u8_vec(a, b).to_bits()
+    let ab: [u8] = a
+    let bb: [u8] = b
+    assert jaro(a, b).to_bits() == generic_jaro<u8>(ab, bb).to_bits()
+    assert jaro_winkler(a, b).to_bits() == generic_jaro_winkler<u8>(ab, bb).to_bits()
+}
+
+test "prop_stack_sorensen_dice_equals_sorted_oracle_exact_bits" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let a: str = draw_ascii_str(mut t, 80u64, 6u64)
+    let b: str = draw_ascii_str(mut t, 80u64, 6u64)
+    assert sorensen_dice(a, b).to_bits() == sorensen_dice_sorted_fallback(a, b).to_bits()
+    assert sorensen_dice(a, b).to_bits() == sorensen_dice(b, a).to_bits()
+
+    let ua: str = draw_unicode_str(mut t, 64u64)
+    let ub: str = draw_unicode_str(mut t, 64u64)
+    assert sorensen_dice(ua, ub).to_bits() == sorensen_dice_sorted_fallback(ua, ub).to_bits()
+    assert sorensen_dice(ua, ub).to_bits() == sorensen_dice(ub, ua).to_bits()
+}
+
+// ===========================================================================
+// 4. Metric Axioms (Identity, Bounds, Dominance, Triangle Inequality)
+// ===========================================================================
+
+test "prop_metric_axioms_and_triangle_inequality" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let x: str = draw_unicode_str(mut t, 24u64)
+    let y: str = draw_unicode_str(mut t, 24u64)
+    let z: str = draw_unicode_str(mut t, 24u64)
+
+    // Identity
+    assert hamming(x, x)? == 0u64
+    assert levenshtein(x, x) == 0u64
+    assert osa_distance(x, x) == 0u64
+    assert damerau_levenshtein(x, x) == 0u64
+    assert normalized_levenshtein(x, x) == 1.0
+    assert normalized_damerau_levenshtein(x, x) == 1.0
+    assert jaro(x, x) == 1.0
+    assert jaro_winkler(x, x) == 1.0
+    assert sorensen_dice(x, x) == 1.0
+
+    // Distance dominance: DL <= OSA <= Levenshtein <= max(|x|, |y|)
+    let d_dl: u64 = damerau_levenshtein(x, y)
+    let d_osa: u64 = osa_distance(x, y)
+    let d_lev: u64 = levenshtein(x, y)
+    let max_len: u64 = max_u64(std.text.char_count(x), std.text.char_count(y))
+    assert d_dl <= d_osa
+    assert d_osa <= d_lev
+    assert d_lev <= max_len
+
+    // Triangle inequality for true metrics (Levenshtein & unrestricted Damerau-Levenshtein)
+    assert levenshtein(x, z) <= levenshtein(x, y) + levenshtein(y, z)
+    assert damerau_levenshtein(x, z) <= damerau_levenshtein(x, y) + damerau_levenshtein(y, z)
+
+    // Normalized score bounds [0.0, 1.0]
+    let nl: f64 = normalized_levenshtein(x, y)
+    let nd: f64 = normalized_damerau_levenshtein(x, y)
+    let jr: f64 = jaro(x, y)
+    let jw: f64 = jaro_winkler(x, y)
+    let sd: f64 = sorensen_dice(x, y)
+    assert nl >= 0.0 && nl <= 1.0
+    assert nd >= 0.0 && nd <= 1.0
+    assert jr >= 0.0 && jr <= 1.0
+    assert jw >= jr && jw <= 1.0
+    assert sd >= 0.0 && sd <= 1.0
+}
+
+// ===========================================================================
+// 5. Zero-Trap Fuzz Suite over Arbitrary Bytes & Slices
+// ===========================================================================
+
+test "fuzz_arbitrary_u8_slices_no_trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let na: u64 = t.pick(96u64)
+    let nb: u64 = t.pick(96u64)
+    let a: Vec<u8> = Vec.with_capacity(na)
+    let b: Vec<u8> = Vec.with_capacity(nb)
+    let i: u64 = 0u64
+    while i < na {
+        a.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < nb {
+        b.push(t.pick(256u64).to_u8())
+        j += 1u64
+    }
+    let sa: [u8] = a.view_of()
+    let sb: [u8] = b.view_of()
+
+    let hres: Result<u64, StrSimError> = try generic_hamming_u8(sa, sb)
+    if na == nb {
+        assert hres is .Ok(_)
+    } else {
+        assert hres == .Err(.DifferentLengthArgs)
+    }
+
+    let lev: u64 = generic_levenshtein_u8(sa, sb)
+    let osa: u64 = generic_osa_distance_u8(sa, sb)
+    let dl: u64 = generic_damerau_levenshtein_u8(sa, sb)
+    assert dl <= osa && osa <= lev
+    assert lev == levenshtein_dp_u8(sa, sb)
+    assert osa == osa_dp_u8(sa, sb)
+    let jr: f64 = generic_jaro_u8(sa, sb)
+    let jw: f64 = generic_jaro_winkler_u8(sa, sb)
+    assert jr >= 0.0 && jr <= 1.0 && jw >= jr && jw <= 1.0
+}
