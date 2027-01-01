@@ -26,3 +26,6 @@
 - `search.blood` (76 LOC, 3 pub fn, 0 pub types)
 - `sorensen.blood` (409 LOC, 2 pub fn, 0 pub types)
 - `types.blood` (334 LOC, 0 pub fn, 3 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
