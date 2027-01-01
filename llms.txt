@@ -1,0 +1,28 @@
+# strsim (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-dep string similarity & edit distance: Myers 64-bit Levenshtein, Hyyrö OSA, Damerau-Levenshtein, peq/TZCNT Jaro-Winkler, Sørensen-Dice, SIMD Hamming, @budget(max_heap_allocs: 0) & strsim 0.11.1 parity
+
+- Version: v0.1.0
+- Package name: strsim
+- Install: `blood pkg add github:Blood-Libs/strsim@v0.1.0`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Text, Search & Unicode
+- Repository: https://github.com/Blood-Libs/strsim
+- Docs: https://blood-libs.github.io/strsim/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 6.312 ms vs Rust 21.00 ms (3.33x Rust/Blood)
+- WASM32: Blood 8.087 ms vs Rust 28.99 ms
+- Native ELF: Blood 217.0 KiB vs Rust 326.9 KiB (-34%)
+- Peak RSS: Blood 1624 KiB vs Rust 2232 KiB (-27%)
+
+## Modules (7 source files, 4500 LOC, 45 pub fn)
+- `damerau.blood` (1338 LOC, 14 pub fn, 0 pub types)
+- `hamming.blood` (191 LOC, 6 pub fn, 0 pub types)
+- `jaro.blood` (609 LOC, 12 pub fn, 0 pub types)
+- `levenshtein.blood` (656 LOC, 8 pub fn, 0 pub types)
+- `search.blood` (76 LOC, 3 pub fn, 0 pub types)
+- `sorensen.blood` (409 LOC, 2 pub fn, 0 pub types)
+- `types.blood` (334 LOC, 0 pub fn, 3 pub types)
